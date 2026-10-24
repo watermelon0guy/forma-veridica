@@ -5,10 +5,12 @@ use calib_targets::{
     printable::{PageOrientation, PageSize, PageSpec},
 };
 use eframe::egui::{ComboBox, Panel, Slider, SliderClamping, TextureOptions, Ui};
-use image::ImageFormat;
 use lib_ui::utils::{dynamic_image_to_color_image, set_color_image_to_texture_handle};
 
-use crate::app::{CalibrationApp, CalibrationStep, charuco_target_spec_to_dynamic_image};
+use crate::app::{
+    CalibrationApp, CalibrationStep, charuco_target_spec_to_bundle,
+    charuco_target_spec_to_dynamic_image,
+};
 
 pub fn charuco_board_screen(app: &mut CalibrationApp, ui: &mut Ui) {
     let dict_len = app
@@ -103,13 +105,16 @@ pub fn charuco_board_screen(app: &mut CalibrationApp, ui: &mut Ui) {
                 };
                 save_page_spec.orientation = PageOrientation::Portrait;
                 save_page_spec.margin_mm = page_margin_mm;
-                match charuco_target_spec_to_dynamic_image(
+                match charuco_target_spec_to_bundle(
                     &app.calibration_config.charuco_board,
                     300,
                     save_page_spec,
                 ) {
-                    Ok(image) => {
-                        if let Err(e) = image.save_with_format(&path, ImageFormat::Png) {
+                    Ok(bundle) => {
+                        // Пишем байты рендера как есть: в них уже есть pHYs (DPI).
+                        // Пересохранение через DynamicImage его теряет, и паттерн
+                        // печатается без физического масштаба.
+                        if let Err(e) = std::fs::write(&path, &bundle.png_bytes) {
                             log::error!("Ошибка сохранения PNG: {e}");
                         }
                     }

@@ -3,7 +3,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use calib_targets::{
     aruco::builtins::DICT_6X6_100,
     charuco::{CharucoBoard, CharucoDetection, MarkerLayout::OpenCvCharuco},
-    printable::{CharucoTargetSpec, PageSpec, PrintableTargetDocument, render_target_bundle},
+    printable::{
+        CharucoTargetSpec, GeneratedTargetBundle, PageSpec, PrintableTargetDocument,
+        render_target_bundle,
+    },
 };
 use eframe::{
     App,
@@ -190,17 +193,58 @@ impl App for CalibrationApp {
     }
 }
 
-pub(crate) fn charuco_target_spec_to_dynamic_image(
+pub(crate) fn charuco_target_spec_to_bundle(
     charuco_target_spec: &CharucoTargetSpec,
     dpi: u32,
     page_spec: PageSpec,
-) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
+) -> Result<GeneratedTargetBundle, Box<dyn std::error::Error>> {
     // Создаём документ для печати (размеры в мм)
     let mut document =
         PrintableTargetDocument::from_charuco_board_spec_mm(&charuco_target_spec.to_board_spec());
     document.render.png_dpi = dpi;
     document.page = page_spec;
     // Рендерим - получаем PNG байты, SVG и JSON
-    let bundle = render_target_bundle(&document)?;
+    Ok(render_target_bundle(&document)?)
+}
+
+pub(crate) fn charuco_target_spec_to_dynamic_image(
+    charuco_target_spec: &CharucoTargetSpec,
+    dpi: u32,
+    page_spec: PageSpec,
+) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
+    // Только для превью: декодирование в DynamicImage теряет pHYs (DPI),
+    // поэтому сохранять на диск надо bundle.png_bytes, а не этот образ.
+    let bundle = charuco_target_spec_to_bundle(charuco_target_spec, dpi, page_spec)?;
     Ok(load_from_memory(&bundle.png_bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calib_targets::printable::{PageOrientation, PageSize};
+
+    /// 5.2: PNG паттерна обязан нести pHYs (физический масштаб), иначе при печати
+    /// размер квадрата «плывёт». Проверяем именно те байты, которые пишутся на диск.
+    #[test]
+    fn rendered_png_carries_physical_scale() {
+        let spec = CharucoTargetSpec::new(11, 8, 20.0, 0.55, DICT_6X6_100)
+            .with_marker_layout(OpenCvCharuco)
+            .with_border_bits(1);
+
+        let mut page = PageSpec::default();
+        let margin_mm = 10.0;
+        page.size = PageSize::Custom {
+            width_mm: spec.square_size_mm * spec.cols as f64 + 2.0 * margin_mm,
+            height_mm: spec.square_size_mm * spec.rows as f64 + 2.0 * margin_mm,
+        };
+        page.orientation = PageOrientation::Portrait;
+        page.margin_mm = margin_mm;
+
+        let bundle = charuco_target_spec_to_bundle(&spec, 300, page).expect("рендер паттерна");
+        let png = bundle.png_bytes;
+
+        assert_eq!(&png[1..4], b"PNG", "не PNG-сигнатура");
+        let has_phys = png.windows(4).any(|w| w == b"pHYs");
+        assert!(has_phys, "в PNG нет pHYs — печать потеряет физический масштаб");
+    }
 }
