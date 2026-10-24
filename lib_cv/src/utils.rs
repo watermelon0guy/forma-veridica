@@ -1,4 +1,4 @@
-use calib_targets::charuco::CharucoDetectionResult;
+use calib_targets::charuco::CharucoDetection;
 use image::{DynamicImage, GenericImageView, Rgba};
 use imageproc::{
     drawing::{draw_cross_mut, draw_hollow_circle_mut, draw_hollow_polygon_mut},
@@ -25,7 +25,7 @@ pub fn split_image_into_quadrants(
     ])
 }
 
-pub fn draw_charuco_detection(img: &DynamicImage, result: &CharucoDetectionResult) -> DynamicImage {
+pub fn draw_charuco_detection(img: &DynamicImage, result: &CharucoDetection) -> DynamicImage {
     let mut img = img.to_rgba8();
 
     // Рисуем углы Charuco зелёным крестиком

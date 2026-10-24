@@ -18,7 +18,7 @@ serde_yml = "0.0.13"
 rfd = "0.17.2"
 image = "0.25.10"
 ffmpeg-next = { version = "9.0.0", default-features = false, features = ["codec", "format", "software-scaling"] }
-calib-targets = "0.10.1"
+calib-targets = "0.15.5"
 vision-calibration="0.7.0"
 sift-wgpu="0.1.0"
 kiddo = "5.3.2"

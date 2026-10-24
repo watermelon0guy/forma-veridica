@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use calib_targets::{
     aruco::builtins::DICT_6X6_100,
-    charuco::{CharucoBoard, CharucoDetectionResult, MarkerLayout::OpenCvCharuco},
+    charuco::{CharucoBoard, CharucoDetection, MarkerLayout::OpenCvCharuco},
     printable::{CharucoTargetSpec, PageSpec, PrintableTargetDocument, render_target_bundle},
 };
 use eframe::{
@@ -48,7 +48,7 @@ pub(crate) struct CalibrationProgress {
 
 pub(crate) struct FrameWithCharucoData {
     pub(crate) frame: u64,
-    pub(crate) charuco_data: Option<CharucoDetectionResult>,
+    pub(crate) charuco_data: Option<CharucoDetection>,
 }
 
 pub(crate) enum CalibrationStep {
@@ -62,7 +62,7 @@ impl Default for CalibrationApp {
     fn default() -> Self {
         let charuco_target_spec = CharucoTargetSpec::new(11, 8, 20.0, 0.55, DICT_6X6_100)
             .with_marker_layout(OpenCvCharuco)
-            .with_border_bits(3);
+            .with_border_bits(1);
         let charuco_board = CharucoBoard::new(charuco_target_spec.to_board_spec())
             .expect("Неправильные даненые по умолчанию для Charuco");
 

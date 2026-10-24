@@ -246,6 +246,9 @@ pub fn detect_aruco_markers(
     img: &GrayImage,
     dict: &calib_targets::aruco::Dictionary,
     params: &DetectionParams,
+    // Ширина кольца вокруг маркера — физическое свойство напечатанной доски.
+    // Должна совпадать со спекой доски, иначе border-score гейт считает не те клетки.
+    border_bits: usize,
 ) -> Vec<MarkerDetection> {
     // Находим четырехугольники
     let mut quads = find_marker_quads(img);
@@ -295,10 +298,7 @@ pub fn detect_aruco_markers(
 
     let cells: Vec<MarkerCell> = quads
         .iter()
-        .map(|q| MarkerCell {
-            gc: Coord::new(0, 0),
-            corners_img: q.corners,
-        })
+        .map(|q| MarkerCell::new(Coord::new(0, 0), q.corners))
         .collect();
 
     let view = GrayImageView {
@@ -348,7 +348,7 @@ pub fn detect_aruco_markers(
     }
 
     let cfg = ScanDecodeConfig::default()
-        .with_border_bits(1)
+        .with_border_bits(border_bits)
         .with_inset_frac(0.04)
         .with_marker_size_rel(1.0)
         .with_min_border_score(params.min_border_score)

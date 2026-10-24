@@ -3,7 +3,7 @@ use std::path::Path;
 use calib_targets::{
     Coord,
     aruco::MarkerDetection,
-    charuco::{CharucoBoard, CharucoCorner, CharucoDetectionResult, CharucoParams},
+    charuco::{CharucoBoard, CharucoCorner, CharucoDetection, CharucoParams},
     core::GridAlignment,
     detect::detect_charuco_best,
 };
@@ -38,7 +38,7 @@ pub use params::{DatasetParams, DetectionParams, SolverParams};
 pub fn get_charuco_grid_first(
     charuco_board: &CharucoBoard,
     img: &GrayImage,
-) -> Option<CharucoDetectionResult> {
+) -> Option<CharucoDetection> {
     let board_spec = charuco_board.spec();
     let params_sweep = CharucoParams::sweep_for_board(&board_spec);
     match detect_charuco_best(img, &params_sweep) {
@@ -61,8 +61,13 @@ pub fn get_charuco_marker_first(
     charuco_board: &CharucoBoard,
     img: &GrayImage,
     detection: &DetectionParams,
-) -> Option<CharucoDetectionResult> {
-    let markers = detect_aruco_markers(img, &charuco_board.spec().dictionary, detection);
+) -> Option<CharucoDetection> {
+    let markers = detect_aruco_markers(
+        img,
+        &charuco_board.spec().dictionary,
+        detection,
+        charuco_board.spec().border_bits,
+    );
 
     let transforms = build_marker_homographies(&charuco_board, &markers);
     if transforms.is_empty() {
@@ -83,7 +88,7 @@ fn convert_to_charuco_result(
     board: &CharucoBoard,
     corners: &[(usize, Point2<f32>)],
     markers: Vec<MarkerDetection>,
-) -> CharucoDetectionResult {
+) -> CharucoDetection {
     // Строим обратный маппинг corner_id -> Coord
     // charuco_corner_id_from_board_corner(col, row): 1-based, col ∈ 1..cols, row ∈ 1..rows
     let mut id_to_grid: std::collections::HashMap<u32, Coord> = std::collections::HashMap::new();
@@ -111,7 +116,7 @@ fn convert_to_charuco_result(
         })
         .collect();
 
-    CharucoDetectionResult::new(charuco_corners, markers, GridAlignment::IDENTITY)
+    CharucoDetection::new(charuco_corners, markers, GridAlignment::IDENTITY)
 }
 
 pub fn calibrate_camera(
