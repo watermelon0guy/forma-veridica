@@ -16,6 +16,7 @@ use vision_calibration::{
         RigViewObs, View,
     },
     planar_intrinsics::{self, FilterOptions, PlanarIntrinsicsExport},
+    optim::RobustLoss,
     prelude::PlanarIntrinsicsProblem,
     rig_extrinsics::{
         self, RigExtrinsicsExport, RigExtrinsicsInput, RigExtrinsicsProblem,
@@ -231,7 +232,7 @@ pub fn calibrate_multiple_with_charuco_from_images(
 
     let rig_dataset = RigExtrinsicsInput::new(rigs, num_cameras)?;
 
-    let mut session = CalibrationSession::<RigExtrinsicsProblem>::new();
+    let mut session = new_rig_session()?;
     session.set_input(rig_dataset)?;
     run_calibration(&mut session)?;
     let result = session.export()?;
@@ -297,6 +298,29 @@ pub fn update_correspondes_views(
     correspondence_views.push(correspondences);
 }
 
+/// Порог Хубера в пикселях: остатки <= scale считаются нормальным шумом
+/// (вес 1), дальше вес падает как scale/|r| — выброс не отбрасывается, но
+/// теряет право диктовать параметры. Хардкод до первого A/B на exp_2, как у
+/// параллакс-гейта 2° в reconstruction.rs.
+const RIG_ROBUST_LOSS_SCALE_PX: f64 = 1.0;
+
+/// Сессия риг-калибровки с включённой робастной потерей.
+///
+/// Без неё все стадии оценивания (пер-камерная ре-оптимизация и риг-BA)
+/// минимизируют обычную сумму квадратов: углы, размеченные или уточнённые
+/// с ошибкой (6.11, N1, 6.1), тянут K и дисторсию пропорционально своей
+/// ошибке — отсюда k2 = -22 в exp_2 при mean 0.25 px.
+fn new_rig_session() -> Result<CalibrationSession<RigExtrinsicsProblem>, Box<dyn std::error::Error>>
+{
+    let mut session = CalibrationSession::<RigExtrinsicsProblem>::new();
+    session.update_config(|c| {
+        c.solver.robust_loss = RobustLoss::Huber {
+            scale: RIG_ROBUST_LOSS_SCALE_PX,
+        };
+    })?;
+    Ok(session)
+}
+
 pub fn calibrate_multiple(
     rigs: Vec<RigView<NoMeta>>,
 ) -> Result<RigExtrinsicsExport, Box<dyn std::error::Error>> {
@@ -320,7 +344,7 @@ pub fn calibrate_multiple(
 
     let rig_dataset = RigExtrinsicsInput::new(rigs, num_cameras)?;
 
-    let mut session = CalibrationSession::<RigExtrinsicsProblem>::new();
+    let mut session = new_rig_session()?;
     session.set_input(rig_dataset)?;
     rig_extrinsics::run_calibration(&mut session)?;
     let result = session.export()?;
@@ -386,7 +410,7 @@ pub fn calibrate_multiple_with_inrinsics(
         })
         .collect();
 
-    let mut session = CalibrationSession::<RigExtrinsicsProblem>::new();
+    let mut session = new_rig_session()?;
     session.set_input(rig_dataset)?;
 
     let mut manual = RigIntrinsicsManualInit::default();
@@ -491,5 +515,23 @@ mod yaml_tests {
             remove_top_level_yaml_field(yaml, "per_feature_residuals"),
             yaml
         );
+    }
+}
+
+#[cfg(test)]
+mod robust_loss_tests {
+    use super::{RIG_ROBUST_LOSS_SCALE_PX, new_rig_session};
+    use vision_calibration::optim::RobustLoss;
+
+    /// 8.1: солвер обязан работать с робастной потерей, а не с суммой квадратов.
+    /// Шаги пайплайна берут loss из конфига сессии (steps.rs:348/398/670/708),
+    /// поэтому достаточно проверить конфиг — бегущий солвер здесь не нужен.
+    #[test]
+    fn rig_session_uses_huber_by_default() {
+        let session = new_rig_session().expect("сессия создаётся");
+        match session.config.solver.robust_loss {
+            RobustLoss::Huber { scale } => assert_eq!(scale, RIG_ROBUST_LOSS_SCALE_PX),
+            other => panic!("ожидался Huber, получено {other:?}"),
+        }
     }
 }
