@@ -25,6 +25,11 @@ pub fn run_calibration(
     if config.cameras.is_empty() {
         return Err("В конфиге калибровки нет ни одной камеры".into());
     }
+    // GUI не вызывает config.validate(), поэтому шаг проверяем здесь: нулевой
+    // шаг зациклил бы цикл ниже.
+    if config.frame_step == 0 {
+        return Err("frame_step должен быть больше нуля".into());
+    }
     let charuco_board = CharucoBoard::new(config.charuco_board.to_board_spec())
         .map_err(|e| format!("Неправильные данные Charuco-доски в конфиге: {e}"))?;
 
@@ -132,6 +137,12 @@ pub fn run_reconstruction(
         return Err("Кол-во камер не совпадает в данных о калибровке и в настройках реконструкции, так быть не должно...".into());
     }
     let num_cameras = calibration_data.cameras.len();
+
+    // GUI не вызывает config.validate(), поэтому шаг проверяем здесь: нулевой
+    // шаг зациклил бы цикл ниже.
+    if config.params.frame_step == 0 {
+        return Err("frame_step должен быть больше нуля".into());
+    }
 
     // 15.1: эпиполярная геометрия строится для пары камер; при N > 2
     // filter_matches_by_epipolar/триангуляция паникуют. Отказываем явно.
