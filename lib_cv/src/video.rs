@@ -98,12 +98,19 @@ impl VideoPlayer {
         if self.total_frames == 0 {
             return Err("Не удалось определить количество кадров в видео".into());
         }
-        if self.current_frame + amount < self.total_frames - 1 {
+        // Достижим последний кадр (индекс total_frames - 1): раньше условие
+        // `< total_frames - 1` молча теряло хвост (7.8).
+        if self.current_frame + amount < self.total_frames {
             self.current_frame += amount;
             self.seek_to_frame(self.current_frame)?;
             self.update_current_time_from_frame();
         } else {
-            return Err("Не получается получить следующий кадр".into());
+            return Err(format!(
+                "Видео закончилось: кадр {} из {}",
+                self.current_frame + amount,
+                self.total_frames
+            )
+            .into());
         }
         Ok(())
     }

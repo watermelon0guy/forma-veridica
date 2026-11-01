@@ -32,6 +32,12 @@ pub fn calibration_screen(app: &mut CalibrationApp, ui: &mut Ui) {
                     // Ещё работает
                 }
                 Err(TryRecvError::Disconnected) => {
+                    // Воркер завершился, не прислав ни результата, ни ошибки
+                    // (например, паника). Раньше это молча сбрасывало состояние и
+                    // экран запускал калибровку заново — бесконечный цикл (17.4/15.2).
+                    log::error!("Поток калибровки завершился без результата");
+                    app.calibration_error =
+                        Some("Поток калибровки завершился без результата (возможна паника в воркере)".to_owned());
                     app.calibration_thread = None;
                     app.calibration_result_rx = None;
                 }

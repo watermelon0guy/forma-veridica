@@ -9,7 +9,8 @@ use lib_cv::reconstruction::{
     track_points_optical_flow_all, triangulate_points_multiple, undistort_points,
 };
 use lib_cv::video::VideoPlayer;
-use log::{error, info, trace};
+use log::{error, info, warn};
+use std::path::Path;
 use vision_calibration::core::{CorrespondenceView, NoMeta, RigView};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
@@ -21,6 +22,9 @@ pub fn run_calibration(
     config: &CalibrationConfig,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<RigExtrinsicsExport, String> {
+    if config.cameras.is_empty() {
+        return Err("В конфиге калибровки нет ни одной камеры".into());
+    }
     let charuco_board = CharucoBoard::new(config.charuco_board.to_board_spec())
         .map_err(|e| format!("Неправильные данные Charuco-доски в конфиге: {e}"))?;
 
@@ -37,6 +41,9 @@ pub fn run_calibration(
         }
     }
 
+    // 16.1/16.2: порядок камер, identity и совпадение разрешения.
+    check_camera_inputs(&video_players, config.cameras.iter().map(|c| c.video_path.clone()))?;
+
     // Переходим к офсетам выбранным на шаге с выравниванием видео
     for (i, player) in video_players.iter_mut().enumerate() {
         if let Err(e) = player.seek_to_time(config.cameras[i].start_time_in_seconds) {
@@ -51,40 +58,46 @@ pub fn run_calibration(
         .max()
         .unwrap_or(1);
 
-    let mut reading_vids = true;
-    while reading_vids {
-        let mut cams_imgs = Vec::new();
-        for player in &mut video_players {
-            trace!(
-                "Кадр:{}, время: {}",
-                player.current_frame(),
-                player.current_time_in_seconds
-            );
-            if reading_vids {
-                on_progress(player.current_frame() as f32 / total_frames as f32);
-            }
+    // 7.8: сэмпл обрабатывается ДО продвижения камер, поэтому последний полный
+    // набор кадров не теряется; цикл выходит после обработки последнего сэмпла.
+    let mut sample_idx: usize = 0;
+    loop {
+        let mut cams_imgs = Vec::with_capacity(video_players.len());
+        for player in &video_players {
             cams_imgs.push(player.dynamic_image().to_luma8());
+        }
+        on_progress(video_players[0].current_frame() as f32 / total_frames as f32);
+
+        update_rigs(
+            &mut img_rigs,
+            &cams_imgs,
+            &charuco_board,
+            &config.detection,
+            &config.dataset,
+        );
+        update_correspondes_views(
+            &mut correspondence_views,
+            &cams_imgs,
+            &charuco_board,
+            &config.detection,
+            &config.dataset,
+        );
+        sample_idx += 1;
+
+        let mut exhausted = false;
+        for player in &mut video_players {
             if player.rewind_forward(config.frame_step).is_err() {
-                info!("Видео закончилось");
-                reading_vids = false;
+                exhausted = true;
             }
         }
-        if reading_vids {
-            update_rigs(
-                &mut img_rigs,
-                &cams_imgs,
-                &charuco_board,
-                &config.detection,
-                &config.dataset,
-            );
-            update_correspondes_views(
-                &mut correspondence_views,
-                &cams_imgs,
-                &charuco_board,
-                &config.detection,
-                &config.dataset,
-            )
+        if exhausted {
+            break;
         }
+    }
+    info!("Калибровка: обработано {sample_idx} полных сэмплов (обе камеры)");
+
+    if sample_idx == 0 {
+        return Err("Калибровка: не обработано ни одного сэмпла".into());
     }
 
     // Транспонируем [frame][cam] -> [cam][frame]
@@ -120,8 +133,12 @@ pub fn run_reconstruction(
     }
     let num_cameras = calibration_data.cameras.len();
 
-    if num_cameras < 2 {
-        return Err("Требуется минимум 2 камеры".into());
+    // 15.1: эпиполярная геометрия строится для пары камер; при N > 2
+    // filter_matches_by_epipolar/триангуляция паникуют. Отказываем явно.
+    if num_cameras != 2 {
+        return Err(format!(
+            "Реконструкция поддерживает ровно 2 камеры, в калибровке их {num_cameras} (см. 15.1)"
+        ));
     }
 
     let mut players: Vec<VideoPlayer> = config
@@ -129,6 +146,9 @@ pub fn run_reconstruction(
         .iter()
         .map(|cam| VideoPlayer::new(&cam.video_path).map_err(|err| err.to_string()))
         .collect::<Result<_, _>>()?;
+
+    // 16.1/16.2: порядок камер, identity и совпадение разрешения.
+    check_camera_inputs(&players, config.cameras.iter().map(|c| c.video_path.clone()))?;
 
     // Применяем смещения времени
     for (player, cam) in players.iter_mut().zip(&config.cameras) {
@@ -147,6 +167,16 @@ pub fn run_reconstruction(
     );
 
     let filtered_matches = min_visible_match_set(&all_matches, all_keypoints[0].len());
+
+    // 17.4: пустой матчинг — это отказ, а не «успешная пустая реконструкция».
+    if filtered_matches.is_empty() {
+        return Err(format!(
+            "Кадр 0: ни одной пары не прошло матчинг/эпиполярный гейт (SIFT слева {}, справа {}). \
+             Проверьте калибровку, порядок камер и разрешение.",
+            all_keypoints[0].len(),
+            all_keypoints.get(1).map(|k| k.len()).unwrap_or(0)
+        ));
+    }
 
     let points_2d_raw = gather_points_2d_from_matches(&filtered_matches, &all_keypoints);
 
@@ -179,7 +209,23 @@ pub fn run_reconstruction(
         cloud.points.len()
     );
 
+    if cloud.points.is_empty() {
+        return Err(format!(
+            "Кадр 0: все {before} триангулированных точек отфильтрованы по confidence \
+             (min_confidence = {}). Прогон дал бы пустые облака.",
+            config.params.min_confidence
+        ));
+    }
+
     std::fs::create_dir_all(&config.output_dir).map_err(|e| e.to_string())?;
+    // 17.5: не смешивать облака прошлых прогонов с новыми.
+    let removed = clear_previous_clouds(&config.output_dir).map_err(|e| e.to_string())?;
+    if removed > 0 {
+        info!(
+            "Очищено {removed} облаков прошлых прогонов в {}",
+            config.output_dir.display()
+        );
+    }
     save_point_cloud(
         &cloud,
         &config
@@ -196,6 +242,7 @@ pub fn run_reconstruction(
     // --- Цикл по оставшимся кадрам ---
     let total_frames = players.iter().map(|p| p.total_frames()).max().unwrap_or(1);
     let mut frame_idx: usize = 1;
+    let mut empty_frames: usize = 0;
 
     loop {
         let mut eof = false;
@@ -263,19 +310,82 @@ pub fn run_reconstruction(
         )
         .map_err(|e| e.to_string())?;
 
+        if cloud.points.is_empty() {
+            empty_frames += 1;
+        }
+
         prev_frames = curr_frames;
         prev_points = new_points;
         frame_idx += 1;
 
         on_progress(players[0].current_frame() as f32 / total_frames as f32);
-
-        if players[0].current_frame() >= total_frames.saturating_sub(config.params.frame_step) {
-            break;
-        }
+        // Явного break здесь нет: цикл завершается, когда rewind_forward
+        // упрётся в конец видео (7.8), и последний сэмпл уже обработан.
     }
 
-    info!("Пайплайн завершён. Обработано {} кадров", frame_idx);
+    if empty_frames > 0 {
+        warn!(
+            "Пустых облаков: {empty_frames} из {} (кадры без триангулированных точек)",
+            frame_idx - 1
+        );
+    }
+    if frame_idx > 1 && empty_frames == frame_idx - 1 {
+        return Err(format!(
+            "Все {} кадров после нулевого пусты — прогон бессмысленен (17.4)",
+            frame_idx - 1
+        ));
+    }
+
+    info!(
+        "Пайплайн завершён. Сэмплов: {frame_idx} (пустых: {empty_frames}), хвост короче шага не обрабатывается"
+    );
     Ok(())
+}
+
+/// Проверки перед прогоном: камеры должны смотреть разные файлы и иметь
+/// одинаковое разрешение (16.1/16.2). Порядок камер логируется — он обязан
+/// совпадать с порядком в конфиге калибровки.
+fn check_camera_inputs(
+    players: &[VideoPlayer],
+    paths: impl Iterator<Item = std::path::PathBuf>,
+) -> Result<(), String> {
+    let paths: Vec<_> = paths.collect();
+    if paths.len() != players.len() {
+        return Err("Число видео не совпадает с числом плееров".into());
+    }
+    for (i, path) in paths.iter().enumerate() {
+        info!("Камера {i}: {}", path.display());
+    }
+    for i in 0..paths.len() {
+        for j in (i + 1)..paths.len() {
+            if paths[i] == paths[j] {
+                return Err(format!(
+                    "Один и тот же файл выбран для камер {i} и {j}: {}",
+                    paths[i].display()
+                ));
+            }
+        }
+    }
+    let sizes: Vec<(u32, u32)> = players.iter().map(|p| p.size()).collect();
+    if sizes.windows(2).any(|w| w[0] != w[1]) {
+        return Err(format!("Разрешения видео не совпадают: {sizes:?}"));
+    }
+    Ok(())
+}
+
+/// Удаляет облака прошлых прогонов (`frame_NNNN.ply`) в каталоге результатов (17.5).
+fn clear_previous_clouds(dir: &Path) -> std::io::Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("frame_") && name.ends_with(".ply") {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn apply_mask<T: Copy>(list: &[T], mask: &[bool]) -> Vec<T> {
@@ -284,4 +394,30 @@ fn apply_mask<T: Copy>(list: &[T], mask: &[bool]) -> Vec<T> {
         .filter(|(i, _)| mask[*i])
         .map(|(_, p)| *p)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clear_previous_clouds;
+
+    /// 17.5: чистим только облака прошлых прогонов, посторонние файлы не трогаем.
+    #[test]
+    fn clears_only_previous_clouds() {
+        let dir = std::env::temp_dir().join(format!(
+            "forma_veridica_clear_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("frame_0000.ply"), b"old").expect("write");
+        std::fs::write(dir.join("frame_0007.ply"), b"old").expect("write");
+        std::fs::write(dir.join("keep.txt"), b"keep").expect("write");
+
+        let removed = clear_previous_clouds(&dir).expect("clear");
+
+        assert_eq!(removed, 2);
+        assert!(!dir.join("frame_0000.ply").exists());
+        assert!(!dir.join("frame_0007.ply").exists());
+        assert!(dir.join("keep.txt").exists());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
 }

@@ -31,6 +31,13 @@ pub fn process_screen(app: &mut ReconstructionApp, ui: &mut Ui) {
                     // Ещё работает
                 }
                 Err(TryRecvError::Disconnected) => {
+                    // Воркер завершился без результата (паника?). Раньше это молча
+                    // сбрасывало состояние, и экран запускал прогон заново — цикл (17.4/15.2).
+                    log::error!("Поток реконструкции завершился без результата");
+                    app.pipeline_result = Some(Err(
+                        "Поток реконструкции завершился без результата (возможна паника в воркере)"
+                            .to_owned(),
+                    ));
                     app.pipeline_thread = None;
                     app.pipeline_result_rx = None;
                 }
