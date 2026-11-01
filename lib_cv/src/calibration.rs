@@ -21,7 +21,7 @@ use vision_calibration::{
     rig_extrinsics::{
         self, RigExtrinsicsExport, RigExtrinsicsInput, RigExtrinsicsProblem,
         RigIntrinsicsManualInit, run_calibration, step_intrinsics_init_all_with_seed,
-        step_intrinsics_optimize_all, step_rig_init, step_rig_optimize,
+        step_rig_init, step_rig_optimize,
     },
     session::CalibrationSession,
 };
@@ -126,6 +126,16 @@ pub fn calibrate_camera(
 ) -> Result<PlanarIntrinsicsExport, Box<dyn std::error::Error>> {
     debug!("Калибровка камеры: {} кадров", correspondence_views.len());
     let mut session = CalibrationSession::<PlanarIntrinsicsProblem>::new();
+    // Робастная потеря и маска нужны здесь, потому что именно этот этап даёт
+    // финальные интринсики: риг-пайплайн пере-оптимизацию больше не делает.
+    session.update_config(|c| {
+        c.solver.robust_loss = RobustLoss::Huber {
+            scale: RIG_ROBUST_LOSS_SCALE_PX,
+        };
+        if let Some(mask) = solver.fix_camera {
+            c.fix_camera = mask;
+        }
+    })?;
     let views = corr_views_to_view_no_meta(correspondence_views);
     let dataset = PlanarDataset::new(views)?;
     session.set_input(dataset)?;
@@ -418,10 +428,36 @@ pub fn calibrate_multiple_with_inrinsics(
     manual.per_cam_distortion = Some(d_vec);
 
     step_intrinsics_init_all_with_seed(&mut session, manual, None)?;
-    step_intrinsics_optimize_all(&mut session, None)?; // опционально
+    // Пере-оптимизацию интринсиков здесь намеренно НЕ делаем: она идёт по
+    // нефильтрованным rig views с захардкоженной полностью свободной маской
+    // (steps.rs:347-352), т.е. затирает и фильтр max_reproj_error, и маску из
+    // SolverParams. Финальными остаются интринсики пер-камерного этапа
+    // (calibrate_camera), где потеря робастная и маска настраивается.
+    // step_intrinsics_init_all_with_seed сам заполняет per_cam_target_poses,
+    // поэтому step_rig_init ниже работает без пропущенной стадии.
     step_rig_init(&mut session)?;
     step_rig_optimize(&mut session, None)?;
     let result: RigExtrinsicsExport = session.export()?;
+
+    // Диагностика репроекции по уровням: `Intrinsic` — «пол» (поза доски своя
+    // для каждой пары камера/вид, экстринсики не участвуют), `RigExtrinsic` —
+    // через модель рига. Разрыв между ними отделяет плохие данные/детекцию от
+    // плохой геометрии рига; mean_reproj_error — training-метрика и этого не
+    // показывает (8.5/8.6).
+    if let Some(dataset) = session.input() {
+        match vision_calibration::analysis::rig_extrinsics_report(&result, dataset) {
+            Ok(report) => {
+                for level in &report.levels {
+                    let s = &level.overall;
+                    info!(
+                        "{:?}: mean={:.3} median={:.3} p95={:.3} max={:.3} n={}",
+                        level.level, s.mean, s.median, s.p95, s.max, s.count
+                    );
+                }
+            }
+            Err(e) => warn!("Не удалось построить отчёт по репроекции: {e}"),
+        }
+    }
 
     // Диагностика результата — те же ключевые метрики, что и в calibrate_multiple
     for (i, cam) in result.cameras.iter().enumerate() {
