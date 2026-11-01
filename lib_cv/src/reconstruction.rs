@@ -389,7 +389,7 @@ fn to_fixed_array(v: &[f32]) -> [f32; SIFT_DIM] {
 /// RootSIFT: L1-нормализация + поэлементный sqrt.
 /// Преобразует Евклидово расстояние в расстояние Хеллингера,
 /// что значительно улучшает качество сопоставления на повторяющихся текстурах.
-fn root_sift_normalize(descriptors: &mut [Vec<f32>]) {
+pub fn root_sift_normalize(descriptors: &mut [Vec<f32>]) {
     for desc in descriptors.iter_mut() {
         let l1: f32 = desc.iter().map(|v| v.abs()).sum();
         if l1 > 1e-10 {

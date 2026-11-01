@@ -28,3 +28,8 @@ imageproc = "0.26.2"
 rayon = "1.12.0"
 optical-flow-lk = "0.3.1"
 clap = { version = "4", features = ["derive"] }
+
+# sift-wgpu: локальная копия с исправленным GPU-путём (device.poll).
+# Подробности — в vendor/sift-wgpu/README.md.
+[patch.crates-io]
+sift-wgpu = { path = "vendor/sift-wgpu" }

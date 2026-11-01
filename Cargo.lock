@@ -3490,6 +3490,7 @@ dependencies = [
  "serde",
  "serde_yml",
  "sift-wgpu",
+ "tokio",
  "vision-calibration",
 ]
 
@@ -5857,8 +5858,6 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "sift-wgpu"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5ff5d76ac088d61dd89ccd2bb9b54a02404cb3e45b4508eed24c78817f23e51"
 dependencies = [
  "bytemuck",
  "console_error_panic_hook",
