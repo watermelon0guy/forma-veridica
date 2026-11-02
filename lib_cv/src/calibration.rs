@@ -121,10 +121,48 @@ fn convert_to_charuco_result(
 }
 
 pub fn calibrate_camera(
-    correspondence_views: Vec<CorrespondenceView>,
+    mut correspondence_views: Vec<CorrespondenceView>,
     solver: &SolverParams,
 ) -> Result<PlanarIntrinsicsExport, Box<dyn std::error::Error>> {
     debug!("Калибровка камеры: {} кадров", correspondence_views.len());
+    // Отдельные позы доски могут быть вырождены (доска почти в профиль, мало
+    // различимых точек). Солвер сообщает номер такого вида, и раньше это
+    // обрывало калибровку камеры целиком. Теперь такой вид выбрасывается.
+    let max_dropped = 10usize;
+    let mut dropped = 0usize;
+    loop {
+        match try_calibrate_camera(&correspondence_views, solver) {
+            Ok(intrinsics) => return Ok(intrinsics),
+            Err(e) => {
+                let Some(view) = degenerate_view_index(&e.to_string()) else {
+                    return Err(e);
+                };
+                if view >= correspondence_views.len() || dropped >= max_dropped {
+                    return Err(e);
+                }
+                warn!(
+                    "Вид {view} вырожден ({}), исключаю из калибровки",
+                    e.to_string().lines().next().unwrap_or("")
+                );
+                correspondence_views.remove(view);
+                dropped += 1;
+            }
+        }
+    }
+}
+
+/// Номер вырожденного вида из текста ошибки солвера
+/// (`... failed to recover pose for view 247: ...`).
+fn degenerate_view_index(message: &str) -> Option<usize> {
+    let after = message.split("for view ").nth(1)?;
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn try_calibrate_camera(
+    correspondence_views: &[CorrespondenceView],
+    solver: &SolverParams,
+) -> Result<PlanarIntrinsicsExport, Box<dyn std::error::Error>> {
     let mut session = CalibrationSession::<PlanarIntrinsicsProblem>::new();
     // Робастная потеря и маска нужны здесь, потому что именно этот этап даёт
     // финальные интринсики: риг-пайплайн пере-оптимизацию больше не делает.
@@ -136,7 +174,7 @@ pub fn calibrate_camera(
             c.fix_camera = mask;
         }
     })?;
-    let views = corr_views_to_view_no_meta(correspondence_views);
+    let views = corr_views_to_view_no_meta(correspondence_views.to_vec());
     let dataset = PlanarDataset::new(views)?;
     session.set_input(dataset)?;
 
