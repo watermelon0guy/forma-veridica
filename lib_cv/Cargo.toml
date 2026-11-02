@@ -11,6 +11,7 @@ image = { workspace = true }
 ffmpeg-next = { workspace = true }
 calib-targets = { workspace = true }
 vision-calibration = { workspace = true }
+sift-features = { workspace = true }
 sift-wgpu = { workspace = true }
 kiddo = { workspace = true }
 nalgebra = { workspace = true }

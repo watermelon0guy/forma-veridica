@@ -3188,6 +3188,7 @@ dependencies = [
  "num",
  "rand 0.8.7",
  "rand_distr 0.4.3",
+ "rayon",
 ]
 
 [[package]]
@@ -3269,6 +3270,15 @@ name = "itertools"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba291022dbbd398a455acf126c1e341954079855bc60dfdda641363bd6922569"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "itertools"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
 dependencies = [
  "either",
 ]
@@ -3489,6 +3499,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_yml",
+ "sift-features",
  "sift-wgpu",
  "tokio",
  "vision-calibration",
@@ -3869,6 +3880,20 @@ dependencies = [
 
 [[package]]
 name = "nalgebra"
+version = "0.33.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d43ddcacf343185dfd6de2ee786d9e8b1c2301622afab66b6c73baf9882abfd"
+dependencies = [
+ "approx",
+ "num-complex",
+ "num-rational",
+ "num-traits",
+ "simba 0.9.1",
+ "typenum",
+]
+
+[[package]]
+name = "nalgebra"
 version = "0.34.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df76ea0ff5c7e6b88689085804d6132ded0ddb9de5ca5b8aeb9eeadc0508a70a"
@@ -4129,6 +4154,17 @@ dependencies = [
  "byteorder",
  "num-bigint",
  "py_literal",
+]
+
+[[package]]
+name = "nshare"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60f2f3256fd1d647fdaac74abad0682766a6ffde01f8ccc138f9e1c641ac997c"
+dependencies = [
+ "image",
+ "nalgebra 0.33.3",
+ "ndarray 0.16.1",
 ]
 
 [[package]]
@@ -5854,6 +5890,19 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "sift-features"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c067ef2111daaaca000b9bc9c8dcf434fd9da2e30b41fefc2d3b62821ff8d65"
+dependencies = [
+ "image",
+ "imageproc 0.25.1",
+ "itertools 0.13.0",
+ "ndarray 0.16.1",
+ "nshare",
+]
 
 [[package]]
 name = "sift-wgpu"

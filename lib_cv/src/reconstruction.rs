@@ -701,6 +701,37 @@ pub fn track_points_optical_flow_all(
 
 /// Epipolar-constrained SIFT matching: KNN by descriptor,
 /// then filter by epipolar distance, then Lowe ratio test.
+/// Детекция SIFT через `sift-features` (реализация, совместимая с OpenCV).
+///
+/// Свой крейт `sift-wgpu` на этих данных находил в 4 раза меньше точек, а его
+/// дескрипторы почти не различались: медиана отношения d1/d2 = 0.967, порог
+/// ratio 0.75 проходили 1.3% запросов против 15% у OpenCV-совместимой
+/// реализации. В итоге матчинг давал десятки пар вместо тысяч.
+fn detect_sift_features(img: &image::DynamicImage) -> (Vec<KeyPoint>, Vec<Vec<f32>>) {
+    let gray = img.to_luma8();
+    let result = sift_features::sift(&gray, None);
+    let keypoints: Vec<KeyPoint> = result
+        .keypoints
+        .iter()
+        .map(|k| KeyPoint {
+            x: k.x,
+            y: k.y,
+            size: k.size,
+            angle: k.angle,
+            response: k.response,
+            octave: 0,
+            layer: 0,
+        })
+        .collect();
+    let descriptors: Vec<Vec<f32>> = result
+        .descriptors
+        .rows()
+        .into_iter()
+        .map(|row| row.iter().map(|&v| v as f32).collect())
+        .collect();
+    (keypoints, descriptors)
+}
+
 pub fn match_with_epipolar_constraint(
     images: &[image::DynamicImage],
     export: &RigExtrinsicsExport,
@@ -712,21 +743,15 @@ pub fn match_with_epipolar_constraint(
         return (vec![], vec![]);
     }
 
-    let sift = Sift::new(1.6, 6, 3, 0.5, 0.01, 15.0);
-
-    // 1. SIFT + RootSIFT
+    // 1. SIFT (`sift-features`, совместим с OpenCV)
     let mut all_keypoints: Vec<Vec<KeyPoint>> = Vec::with_capacity(num_cameras);
     let mut all_descriptors: Vec<Vec<Vec<f32>>> = Vec::with_capacity(num_cameras);
 
     for (i, img) in images.iter().enumerate() {
-        let (kp, desc) = sift.detect_and_compute(img);
+        let (kp, desc) = detect_sift_features(img);
         debug!("Camera {i}: {} keypoints", kp.len());
         all_keypoints.push(kp);
         all_descriptors.push(desc);
-    }
-
-    for desc in all_descriptors.iter_mut() {
-        root_sift_normalize(desc);
     }
 
     // 2. Undistort all keypoints
