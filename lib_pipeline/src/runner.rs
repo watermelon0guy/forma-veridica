@@ -8,13 +8,44 @@ use lib_cv::reconstruction::{
     match_with_epipolar_constraint, min_visible_match_set, save_point_cloud,
     track_points_optical_flow_all, triangulate_points_multiple, undistort_points,
 };
-use lib_cv::video::VideoPlayer;
+use lib_cv::video::{Advance, VideoPlayer};
 use log::{error, info, warn};
 use std::path::Path;
 use vision_calibration::core::{CorrespondenceView, NoMeta, RigView};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
 use crate::config::{CalibrationConfig, ReconstructionConfig};
+
+/// Общая временная сетка для всех камер: `target(k, i) = offset_i + k · step`.
+///
+/// Шаг считается целочисленно из номинальной частоты и умножается на номер
+/// сэмпла (без накопления ошибки). Цели — абсолютные моменты времени, а не
+/// индексы кадров, поэтому камеры с разной фактической частотой (VFR) остаются
+/// согласованными: кадр для каждой выбирается по ближайшему PTS.
+struct SampleGrid {
+    step_micros: i64,
+    offsets_micros: Vec<i64>,
+    tolerance_micros: i64,
+}
+
+impl SampleGrid {
+    fn new(frame_step: u64, fps: f32, offsets_seconds: impl IntoIterator<Item = f64>) -> Self {
+        let fps = if fps > 0.0 { fps } else { 30.0 };
+        let frame_interval = (1e6 / fps as f64) as i64;
+        Self {
+            step_micros: frame_interval * frame_step.max(1) as i64,
+            offsets_micros: offsets_seconds
+                .into_iter()
+                .map(|s| (s * 1e6) as i64)
+                .collect(),
+            tolerance_micros: frame_interval / 2,
+        }
+    }
+
+    fn target(&self, sample: u64, camera: usize) -> i64 {
+        self.offsets_micros[camera] + self.step_micros * sample as i64
+    }
+}
 
 /// Полный прогон калибровки по конфигу: чтение видео, детекция ChArUco,
 /// покамерная калибровка интринсиков и финальная калибровка рига.
@@ -57,21 +88,59 @@ pub fn run_calibration(
         }
     }
 
-    let total_frames = video_players
+    let duration_seconds = video_players
         .iter()
-        .map(|p| p.total_frames())
-        .max()
-        .unwrap_or(1);
+        .map(|p| p.length_in_seconds())
+        .fold(f64::INFINITY, f64::min);
+    let reference_fps = video_players
+        .iter()
+        .map(|p| p.nominal_fps())
+        .fold(0.0f32, f32::max);
+    let grid = SampleGrid::new(
+        config.frame_step,
+        reference_fps,
+        config.cameras.iter().map(|c| c.start_time_in_seconds),
+    );
 
-    // 7.8: сэмпл обрабатывается ДО продвижения камер, поэтому последний полный
-    // набор кадров не теряется; цикл выходит после обработки последнего сэмпла.
+    // Кадры выбираются по PTS-сетке: все камеры берут кадр, ближайший к одному
+    // и тому же моменту времени. Сэмпл принимается только целиком.
     let mut sample_idx: usize = 0;
+    let mut skipped_gap: usize = 0;
+    let mut sample: u64 = 0;
     loop {
         let mut cams_imgs = Vec::with_capacity(video_players.len());
-        for player in &video_players {
-            cams_imgs.push(player.dynamic_image().to_luma8());
+        let mut complete = true;
+        let mut ended = false;
+        for (cam, player) in video_players.iter_mut().enumerate() {
+            match player
+                .frame_nearest(grid.target(sample, cam), grid.tolerance_micros)
+                .map_err(|e| e.to_string())?
+            {
+                Advance::Frame { .. } => cams_imgs.push(player.dynamic_image().to_luma8()),
+                Advance::Gap { .. } => {
+                    skipped_gap += 1;
+                    complete = false;
+                    break;
+                }
+                Advance::EndOfStream => {
+                    ended = true;
+                    complete = false;
+                    break;
+                }
+            }
         }
-        on_progress(video_players[0].current_frame() as f32 / total_frames as f32);
+        if !complete {
+            if ended {
+                break;
+            }
+            sample += 1;
+            continue;
+        }
+
+        if duration_seconds.is_finite() && duration_seconds > 0.0 {
+            let t = (grid.target(sample, 0) as f64 / 1e6) / duration_seconds;
+            on_progress(t.clamp(0.0, 1.0) as f32);
+        }
 
         update_rigs(
             &mut img_rigs,
@@ -88,18 +157,11 @@ pub fn run_calibration(
             &config.dataset,
         );
         sample_idx += 1;
-
-        let mut exhausted = false;
-        for player in &mut video_players {
-            if player.rewind_forward(config.frame_step).is_err() {
-                exhausted = true;
-            }
-        }
-        if exhausted {
-            break;
-        }
+        sample += 1;
     }
-    info!("Калибровка: обработано {sample_idx} полных сэмплов (обе камеры)");
+    info!(
+        "Калибровка: обработано {sample_idx} полных сэмплов (пропущено по гэпам: {skipped_gap})"
+    );
 
     if sample_idx == 0 {
         return Err("Калибровка: не обработано ни одного сэмпла".into());
@@ -251,23 +313,54 @@ pub fn run_reconstruction(
     let mut prev_points = points_2d_raw;
 
     // --- Цикл по оставшимся кадрам ---
-    let total_frames = players.iter().map(|p| p.total_frames()).max().unwrap_or(1);
+    // Кадры берутся по общей временной сетке: все камеры — ближайший к одному
+    // и тому же моменту кадр (см. `SampleGrid`). Раньше камеры двигались
+    // независимыми `rewind_forward(frame_step)`, что на VFR расходилось.
+    let duration_seconds = players
+        .iter()
+        .map(|p| p.length_in_seconds())
+        .fold(f64::INFINITY, f64::min);
+    let reference_fps = players.iter().map(|p| p.nominal_fps()).fold(0.0f32, f32::max);
+    let grid = SampleGrid::new(
+        config.params.frame_step,
+        reference_fps,
+        config.cameras.iter().map(|c| c.start_time_in_seconds),
+    );
     let mut frame_idx: usize = 1;
     let mut empty_frames: usize = 0;
+    let mut skipped_gap: usize = 0;
+    let mut sample: u64 = 1;
 
     loop {
-        let mut eof = false;
-        for p in &mut players {
-            if p.rewind_forward(config.params.frame_step).is_err() {
-                eof = true;
-                break;
+        let mut curr_frames = Vec::with_capacity(players.len());
+        let mut complete = true;
+        let mut ended = false;
+        for (cam, player) in players.iter_mut().enumerate() {
+            match player
+                .frame_nearest(grid.target(sample, cam), grid.tolerance_micros)
+                .map_err(|e| e.to_string())?
+            {
+                Advance::Frame { .. } => curr_frames.push(player.dynamic_image().clone()),
+                Advance::Gap { .. } => {
+                    skipped_gap += 1;
+                    complete = false;
+                    break;
+                }
+                Advance::EndOfStream => {
+                    ended = true;
+                    complete = false;
+                    break;
+                }
             }
         }
-        if eof {
-            break;
+        if !complete {
+            if ended {
+                break;
+            }
+            sample += 1;
+            continue;
         }
-
-        let curr_frames: Vec<_> = players.iter().map(|p| p.dynamic_image().clone()).collect();
+        sample += 1;
 
         let prev_gray: Vec<_> = prev_frames.iter().map(|f| f.to_luma8()).collect();
         let curr_gray: Vec<_> = curr_frames.iter().map(|f| f.to_luma8()).collect();
@@ -329,7 +422,10 @@ pub fn run_reconstruction(
         prev_points = new_points;
         frame_idx += 1;
 
-        on_progress(players[0].current_frame() as f32 / total_frames as f32);
+        if duration_seconds.is_finite() && duration_seconds > 0.0 {
+            let t = (players[0].current_pts_micros().unwrap_or(0) as f64 / 1e6) / duration_seconds;
+            on_progress(t.clamp(0.0, 1.0) as f32);
+        }
         // Явного break здесь нет: цикл завершается, когда rewind_forward
         // упрётся в конец видео (7.8), и последний сэмпл уже обработан.
     }
@@ -348,7 +444,7 @@ pub fn run_reconstruction(
     }
 
     info!(
-        "Пайплайн завершён. Сэмплов: {frame_idx} (пустых: {empty_frames}), хвост короче шага не обрабатывается"
+        "Пайплайн завершён. Сэмплов: {frame_idx} (пустых: {empty_frames}, пропущено по гэпам: {skipped_gap})"
     );
     Ok(())
 }
