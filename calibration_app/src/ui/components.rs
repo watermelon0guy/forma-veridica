@@ -52,13 +52,13 @@ pub fn render_video_card_with_buttons(
                             &mut video_player.current_time_in_seconds,
                             0.0..=duration_in_seconds,
                         ));
-                        if slider_response.changed() {
-                            video_player.update_current_frame_from_time_in_seconds(
-                                video_player.current_time_in_seconds,
-                            );
-                            if let Err(e) =
-                                video_player.seek_to_time(video_player.current_time_in_seconds)
-                            {
+                        // Сик только когда пользователь отпустил ползунок: иначе
+                        // на каждый кадр перетаскивания уходил контейнерный seek (N3),
+                        // а поле времени перезаписывалось запрошенным значением.
+                        let released =
+                            slider_response.drag_stopped() || (slider_response.changed() && !slider_response.dragged());
+                        if released {
+                            if let Err(e) = video_player.seek_to_time(video_player.current_time_in_seconds) {
                                 error!("Ошибка при поиске по времени: {e}");
                             }
                         }
