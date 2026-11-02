@@ -15,36 +15,38 @@ extern crate ffmpeg_next as ffmpeg;
 /// Насколько далеко вперёд имеет смысл прыгать сиком, а не докручивать декодером.
 const SEEK_FORWARD_THRESHOLD_MICROS: i64 = 2_000_000;
 
-/// Исход попытки получить кадр. Конец потока — не ошибка (N9/17.4).
-#[derive(Debug, Clone, PartialEq)]
-pub enum Advance {
-    /// Кадр отдан; его PTS доступен через `current_pts_micros()`.
-    Frame { pts_micros: Option<i64> },
-    /// Поток закончился.
-    EndOfStream,
-    /// Ближайший доступный кадр оказался дальше цели больше чем на допуск
-    /// (дефицит пакетов или гэп во времени).
-    Gap { got_micros: i64, target_micros: i64 },
-}
+/// `AV_NOPTS_VALUE`: у потоков без оценённого старта `stream.start_time()` отдаёт его.
+const AV_NOPTS_VALUE: i64 = i64::MIN;
 
 /// Ошибки чтения видео. Отдельный тип нужен, чтобы отличать штатный конец
-/// потока от реальной поломки (N9/17.4): раньше `runner` ловил `Err` как «EOF».
+/// потока от реальной поломки (N9/17.4).
 #[derive(Debug)]
 pub enum VideoError {
+    /// Штатный конец потока — не поломка.
+    EndOfStream,
     Ffmpeg(ffmpeg::Error),
+    Decode(ffmpeg::Error),
     Other(String),
 }
 
 impl std::fmt::Display for VideoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Ffmpeg(e) => write!(f, "{e}"),
+            Self::EndOfStream => write!(f, "видео закончилось"),
+            Self::Ffmpeg(e) | Self::Decode(e) => write!(f, "{e}"),
             Self::Other(msg) => write!(f, "{msg}"),
         }
     }
 }
 
-impl std::error::Error for VideoError {}
+impl std::error::Error for VideoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ffmpeg(e) | Self::Decode(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<ffmpeg::Error> for VideoError {
     fn from(e: ffmpeg::Error) -> Self {
@@ -64,28 +66,54 @@ impl From<&str> for VideoError {
     }
 }
 
+/// Исход попытки получить кадр. Конец потока — не ошибка (N9/17.4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Advance {
+    /// Кадр отдан; его PTS доступен через `current_pts_micros()`.
+    Frame { pts_micros: Option<i64> },
+    /// Поток закончился.
+    EndOfStream,
+    /// Ближайший доступный кадр оказался дальше цели больше чем на допуск
+    /// (реальный разрыв во времени, а не «поток медленнее номинала»).
+    Gap { got_micros: i64, target_micros: i64 },
+}
+
+/// Перевод тиков `time_base` в микросекунды без переполнения.
+fn rescale_to_micros(ticks: i64, num: i64, den: i64) -> i64 {
+    if den == 0 || num <= 0 || ticks == AV_NOPTS_VALUE {
+        return 0;
+    }
+    let value = (ticks as i128) * (num as i128) * 1_000_000 / (den as i128);
+    value.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
 pub struct VideoPlayer {
     input: Input,
     video_stream_index: usize,
     decoder: VideoDecoder,
     scaler: ScalingContext,
     size: (u32, u32),
+    /// Счётчик отданных кадров (не вычисляется из PTS: усечение даёт коллизии).
     current_frame: u64,
     pub current_time_in_seconds: f64,
     total_frames: u64,
     duration_seconds: f64,
     frame_rate: f32,
     color_image: DynamicImage,
-    /// Длительность одного тика `time_base` в секундах (для перевода PTS).
-    time_base_seconds: f64,
-    /// `stream.start_time()` в микросекундах: PTS потока может начинаться не с нуля.
+    /// Числитель `time_base` потока (перевод PTS целочисленный).
+    time_base_num: i64,
+    /// Знаменатель `time_base` потока.
+    time_base_den: i64,
+    /// `stream.start_time()` в микросекундах: PTS может начинаться не с нуля.
     start_time_micros: i64,
-    /// PTS текущего кадра в микросекундах от начала потока (фактический, не запрошенный).
+    /// PTS текущего кадра в микросекундах от начала потока (фактический).
     current_pts_micros: Option<i64>,
     /// Декодеру уже отправлен EOF — повторно отправлять нельзя.
     eof_sent: bool,
-    /// Кадр, оказавшийся перед целью: нужен, чтобы выбрать ближайший (VFR).
-    pending: Option<(i64, DynamicImage)>,
+    /// Сколько кадров декодировано всего.
+    decoded_frames: u64,
+    /// Уже декодированный кадр, не понадобившийся в прошлом вызове.
+    lookahead: Option<(i64, VideoFrame)>,
 }
 
 impl VideoPlayer {
@@ -96,8 +124,17 @@ impl VideoPlayer {
             .best(Type::Video)
             .ok_or(VideoError::Other("Не удалось найти видеопоток".into()))?;
         let video_stream_index = stream.index();
-        let time_base_seconds = f64::from(stream.time_base());
-        let start_time_micros = (stream.start_time() as f64 * time_base_seconds * 1e6) as i64;
+
+        let tb = stream.time_base();
+        let time_base_num = i64::from(tb.numerator());
+        let time_base_den = i64::from(tb.denominator());
+        let raw_start = stream.start_time();
+        let start_time_micros = if raw_start == AV_NOPTS_VALUE {
+            log::warn!("Поток без корректного start_time, считаю его нулевым");
+            0
+        } else {
+            rescale_to_micros(raw_start, time_base_num, time_base_den)
+        };
 
         let decoder = CodecContext::from_parameters(stream.parameters())?
             .decoder()
@@ -149,11 +186,13 @@ impl VideoPlayer {
             duration_seconds,
             frame_rate,
             color_image: DynamicImage::default(),
-            time_base_seconds,
+            time_base_num,
+            time_base_den,
             start_time_micros,
             current_pts_micros: None,
             eof_sent: false,
-            pending: None,
+            decoded_frames: 0,
+            lookahead: None,
         };
 
         player.update_frame()?;
@@ -163,30 +202,29 @@ impl VideoPlayer {
     /// Шаг вперёд на `amount` кадров (по номинальной частоте), с точностью до PTS.
     pub fn rewind_forward(&mut self, amount: u64) -> Result<(), VideoError> {
         let interval = self.frame_interval_micros();
-        let base = self.current_pts_micros.ok_or_else(|| {
-            VideoError::Other("Неизвестен PTS текущего кадра".into())
-        })?;
+        let base = self
+            .current_pts_micros
+            .ok_or_else(|| VideoError::Other("Неизвестен PTS текущего кадра".into()))?;
         let target = base + amount as i64 * interval;
-        match self.frame_nearest(target, interval / 2)? {
+        match self.frame_nearest(target, interval)? {
             Advance::Frame { .. } | Advance::Gap { .. } => Ok(()),
-            Advance::EndOfStream => Err(VideoError::Other(format!(
-                "Видео закончилось: цель {target} мкс от начала"
-            ))),
+            Advance::EndOfStream => Err(VideoError::EndOfStream),
         }
     }
 
-    /// Шаг назад на `amount` кадров; кадр 0 достижим (7.7).
+    /// Шаг назад на `amount` кадров; кадр 0 достижим, левее него — ошибка (7.7).
     pub fn rewind_backward(&mut self, amount: u64) -> Result<(), VideoError> {
         let interval = self.frame_interval_micros();
-        let base = self.current_pts_micros.ok_or_else(|| {
-            VideoError::Other("Неизвестен PTS текущего кадра".into())
-        })?;
-        let target = (base - amount as i64 * interval).max(0);
-        match self.frame_nearest(target, interval / 2)? {
+        let base = self
+            .current_pts_micros
+            .ok_or_else(|| VideoError::Other("Неизвестен PTS текущего кадра".into()))?;
+        let target = base - amount as i64 * interval;
+        if target < 0 {
+            return Err(VideoError::Other("Это начало видео".into()));
+        }
+        match self.frame_nearest(target, interval)? {
             Advance::Frame { .. } | Advance::Gap { .. } => Ok(()),
-            Advance::EndOfStream => Err(VideoError::Other(
-                "Не удалось вернуться к предыдущему кадру".into(),
-            )),
+            Advance::EndOfStream => Err(VideoError::EndOfStream),
         }
     }
 
@@ -221,36 +259,130 @@ impl VideoPlayer {
         let tolerance = self.frame_interval_micros();
         match self.frame_nearest(target, tolerance)? {
             Advance::Frame { .. } | Advance::Gap { .. } => Ok(()),
-            Advance::EndOfStream => Err(format!("Кадра {frame} нет в видео").into()),
+            Advance::EndOfStream => Err(VideoError::EndOfStream),
         }
     }
 
     pub fn update_frame(&mut self) -> Result<(), VideoError> {
         let Some((rgb_frame, pts)) = self.decode_next_frame()? else {
-            return Err(VideoError::Other("Видео закончилось".into()));
+            return Err(VideoError::EndOfStream);
         };
-        self.color_image = rgb_frame_to_dynamic_image(&rgb_frame)?;
-        self.current_pts_micros = pts;
-        if let Some(pts) = pts {
-            // Время кадра — фактическое, из PTS, а не запрошенное (7.1/N3).
-            self.current_time_in_seconds = pts as f64 / 1e6;
-            if self.frame_rate > 0.0 {
-                self.current_frame = (self.current_time_in_seconds * self.frame_rate as f64) as u64;
-            }
-        }
+        let image = rgb_frame_to_dynamic_image(&rgb_frame)?;
+        self.set_current(image, pts);
         Ok(())
     }
 
-    /// Перевод тиков потока в микросекунды с учётом ненулевого `start_time`.
-    fn ticks_to_micros(&self, ticks: i64) -> i64 {
-        ((ticks as f64 * self.time_base_seconds * 1e6) as i64) - self.start_time_micros
+    /// Единственная точка изменения состояния текущего кадра: держит картинку,
+    /// PTS, время и счётчик согласованными (в том числе при PTS = None).
+    fn set_current(&mut self, image: DynamicImage, pts_micros: Option<i64>) {
+        self.color_image = image;
+        self.current_pts_micros = pts_micros;
+        self.decoded_frames += 1;
+        self.current_frame = self.decoded_frames;
+        if let Some(pts) = pts_micros {
+            self.current_time_in_seconds = pts as f64 / 1e6;
+        }
     }
 
-    /// Фактический PTS текущего кадра в микросекундах от начала потока.
-    pub fn current_pts_micros(&self) -> Option<i64> { self.current_pts_micros }
+    fn classify(&self, pts: i64, target: i64, tolerance: i64) -> Advance {
+        if (pts - target).abs() > tolerance {
+            Advance::Gap {
+                got_micros: pts,
+                target_micros: target,
+            }
+        } else {
+            Advance::Frame {
+                pts_micros: Some(pts),
+            }
+        }
+    }
 
-    /// Номинальная частота кадров (для шага по умолчанию; при VFR — только номинал).
-    pub fn nominal_fps(&self) -> f32 { self.frame_rate }
+    /// Отдать кадр, **ближайший** к `target` по PTS (может быть и до цели).
+    ///
+    /// «Ближайший», а не «первый не раньше»: на VFR шаг по номинальной частоте
+    /// не попадает в границы кадров, и выбор «первого после» систематически
+    /// съезжает вперёд (~1 лишний кадр за шаг на exp_4).
+    ///
+    /// Декодированный кадр, который сейчас не понадобился, сохраняется в
+    /// `lookahead` и отдаётся следующим вызовом — без повторного декодирования.
+    pub fn frame_nearest(
+        &mut self,
+        target_micros: i64,
+        tolerance_micros: i64,
+    ) -> Result<Advance, VideoError> {
+        // Кадр, который уже стоит на месте и попадает в допуск, не трогаем:
+        // иначе первый сэмпл после `seek_to_time` уезжал бы на кадр вперёд.
+        if self.lookahead.is_none() {
+            if let Some(cur) = self.current_pts_micros {
+                if (target_micros - cur).abs() <= tolerance_micros {
+                    return Ok(Advance::Frame {
+                        pts_micros: Some(cur),
+                    });
+                }
+            }
+        }
+
+        let need_seek = match self.current_pts_micros {
+            None => true,
+            Some(cur) => target_micros < cur || target_micros - cur > SEEK_FORWARD_THRESHOLD_MICROS,
+        };
+        if need_seek {
+            self.seek(target_micros)?;
+        }
+
+        // Кандидат «снизу» (последний до цели) и «сверху» (первый после).
+        let mut below: Option<(i64, VideoFrame)> = None;
+        let mut above: Option<(i64, VideoFrame)> = None;
+        if let Some((pts, frame)) = self.lookahead.take() {
+            if pts < target_micros {
+                below = Some((pts, frame));
+            } else {
+                above = Some((pts, frame));
+            }
+        }
+
+        while above.is_none() {
+            match self.decode_next_frame()? {
+                Some((frame, Some(pts))) => {
+                    if pts < target_micros {
+                        below = Some((pts, frame));
+                    } else {
+                        above = Some((pts, frame));
+                    }
+                }
+                // PTS неизвестен (битый поток) — отдаём кадр как есть.
+                Some((frame, None)) => {
+                    let image = rgb_frame_to_dynamic_image(&frame)?;
+                    self.set_current(image, None);
+                    return Ok(Advance::Frame { pts_micros: None });
+                }
+                None => break,
+            }
+        }
+
+        let choose_above = match (&below, &above) {
+            (Some((pb, _)), Some((pa, _))) => target_micros - pb > pa - target_micros,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (None, None) => return Ok(Advance::EndOfStream),
+        };
+
+        let (pts, frame) = if choose_above {
+            let (pa, frame) = above.take().expect("проверено выше");
+            (pa, frame)
+        } else {
+            let (pb, frame) = below.take().expect("проверено выше");
+            if let Some((pa, above_frame)) = above.take() {
+                // Декодирован, но не нужен сейчас — не декодируем его снова.
+                self.lookahead = Some((pa, above_frame));
+            }
+            (pb, frame)
+        };
+
+        let image = rgb_frame_to_dynamic_image(&frame)?;
+        self.set_current(image, Some(pts));
+        Ok(self.classify(pts, target_micros, tolerance_micros))
+    }
 
     pub fn size(&self) -> (u32, u32) {
         self.size
@@ -258,17 +390,6 @@ impl VideoPlayer {
 
     pub fn length_in_seconds(&self) -> f64 {
         self.duration_seconds
-    }
-
-    pub fn update_current_time_from_frame(&mut self) {
-        self.current_time_in_seconds = self.current_frame as f64 / self.frame_rate as f64;
-    }
-
-    pub fn update_current_frame_from_time_in_seconds(&mut self, seconds: f64) {
-        self.current_frame = (seconds * self.frame_rate as f64) as u64;
-        if self.current_frame >= self.total_frames {
-            self.current_frame = self.total_frames.saturating_sub(1);
-        }
     }
 
     pub fn current_frame(&self) -> u64 {
@@ -279,12 +400,18 @@ impl VideoPlayer {
         &self.color_image
     }
 
-    pub fn _frame_rate(&self) -> f32 {
-        self.frame_rate
-    }
-
     pub fn total_frames(&self) -> u64 {
         self.total_frames
+    }
+
+    /// Фактический PTS текущего кадра в микросекундах от начала потока.
+    pub fn current_pts_micros(&self) -> Option<i64> {
+        self.current_pts_micros
+    }
+
+    /// Номинальная частота кадров (при VFR — только номинал).
+    pub fn nominal_fps(&self) -> f32 {
+        self.frame_rate
     }
 
     /// Перейти к ключевому кадру **не позже** `timestamp_micros` и сбросить декодер.
@@ -298,149 +425,13 @@ impl VideoPlayer {
         self.decoder.flush();
         self.eof_sent = false;
         self.current_pts_micros = None;
+        self.lookahead = None;
         result?;
         Ok(())
     }
 
-    /// Отдать кадр, **ближайший** к `target` по PTS (может быть и до цели).
-    ///
-    /// Именно «ближайший», а не «первый не раньше»: на VFR-потоке шаг по
-    /// номинальной частоте не попадает в границы кадров, и выбор «первого после»
-    /// систематически съезжает вперёд — на exp_4 это давало ~1 лишний кадр за шаг
-    /// (86 сэмплов вместо 103).
-    pub fn frame_nearest(
-        &mut self,
-        target_micros: i64,
-        tolerance_micros: i64,
-    ) -> Result<Advance, VideoError> {
-        let need_seek = match self.current_pts_micros {
-            None => true,
-            Some(cur) => target_micros < cur || target_micros - cur > SEEK_FORWARD_THRESHOLD_MICROS,
-        };
-        if need_seek {
-            self.seek(target_micros)?;
-        }
-        self.pending = None;
-
-        loop {
-            match self.decode_next_frame()? {
-                Some((rgb_frame, pts)) => match pts {
-                    // До цели — держим как кандидата «снизу» и читаем дальше.
-                    Some(p) if p < target_micros => {
-                        self.pending = Some((p, rgb_frame_to_dynamic_image(&rgb_frame)?));
-                    }
-                    Some(p) => {
-                        let take_previous = self
-                            .pending
-                            .as_ref()
-                            .is_some_and(|(pp, _)| target_micros - pp <= p - target_micros);
-                        if take_previous {
-                            let (pp, image) = self.pending.take().expect("проверено выше");
-                            self.color_image = image;
-                            self.current_pts_micros = Some(pp);
-                            self.current_time_in_seconds = pp as f64 / 1e6;
-                            self.sync_frame_counter();
-                            return Ok(self.classify(pp, target_micros, tolerance_micros));
-                        }
-                        self.pending = None;
-                        self.color_image = rgb_frame_to_dynamic_image(&rgb_frame)?;
-                        self.current_pts_micros = Some(p);
-                        self.current_time_in_seconds = p as f64 / 1e6;
-                        self.sync_frame_counter();
-                        return Ok(self.classify(p, target_micros, tolerance_micros));
-                    }
-                    // PTS неизвестен (битый поток) — отдаём кадр как есть.
-                    None => {
-                        self.pending = None;
-                        self.color_image = rgb_frame_to_dynamic_image(&rgb_frame)?;
-                        return Ok(Advance::Frame { pts_micros: None });
-                    }
-                },
-                None => {
-                    // Поток кончился: если остался кандидат «снизу» — он и есть ближайший.
-                    if let Some((pp, image)) = self.pending.take() {
-                        self.color_image = image;
-                        self.current_pts_micros = Some(pp);
-                        self.current_time_in_seconds = pp as f64 / 1e6;
-                        self.sync_frame_counter();
-                        return Ok(self.classify(pp, target_micros, tolerance_micros));
-                    }
-                    return Ok(Advance::EndOfStream);
-                }
-            }
-        }
-    }
-
-    fn classify(&self, pts: i64, target: i64, tolerance: i64) -> Advance {
-        if (pts - target).abs() > tolerance {
-            Advance::Gap {
-                got_micros: pts,
-                target_micros: target,
-            }
-        } else {
-            Advance::Frame { pts_micros: Some(pts) }
-        }
-    }
-
-    fn sync_frame_counter(&mut self) {
-        if self.frame_rate > 0.0 {
-            self.current_frame = (self.current_time_in_seconds * self.frame_rate as f64) as u64;
-        }
-    }
-
-    /// Единственный примитив выборки: отдать первый кадр с `pts >= target`.
-    ///
-    /// Сик делается только если цель позади головы чтения или далеко впереди —
-    /// на монотонном проходе контейнер не трогается вовсе (было ~11.8k seek'ов
-    /// за прогон). Именно это свойство закрывает N9: кадр отдаётся, когда его
-    /// PTS действительно дошёл до цели, а не «первый после ключевого».
-    pub fn frame_at_or_after(
-        &mut self,
-        target_micros: i64,
-        tolerance_micros: i64,
-    ) -> Result<Advance, VideoError> {
-        let need_seek = match self.current_pts_micros {
-            None => true,
-            Some(cur) => target_micros < cur || target_micros - cur > SEEK_FORWARD_THRESHOLD_MICROS,
-        };
-        if need_seek {
-            self.seek(target_micros)?;
-        }
-
-        loop {
-            match self.decode_next_frame()? {
-                Some((rgb_frame, pts)) => {
-                    self.color_image = rgb_frame_to_dynamic_image(&rgb_frame)?;
-                    self.current_pts_micros = pts;
-                    if let Some(pts) = pts {
-                        self.current_time_in_seconds = pts as f64 / 1e6;
-                        if self.frame_rate > 0.0 {
-                            self.current_frame =
-                                (self.current_time_in_seconds * self.frame_rate as f64) as u64;
-                        }
-                        if pts >= target_micros {
-                            return if pts - target_micros > tolerance_micros {
-                                Ok(Advance::Gap {
-                                    got_micros: pts,
-                                    target_micros,
-                                })
-                            } else {
-                                Ok(Advance::Frame {
-                                    pts_micros: Some(pts),
-                                })
-                            };
-                        }
-                    } else {
-                        // PTS неизвестен (битый поток) — отдаём кадр как есть.
-                        return Ok(Advance::Frame { pts_micros: None });
-                    }
-                }
-                None => return Ok(Advance::EndOfStream),
-            }
-        }
-    }
-
     /// Декодировать следующий кадр и переконвертировать его в RGB24.
+    /// `None` — поток закончился (не ошибка).
     fn decode_next_frame(&mut self) -> Result<Option<(VideoFrame, Option<i64>)>, VideoError> {
         let mut decoded = VideoFrame::empty();
         loop {
@@ -454,9 +445,9 @@ impl VideoPlayer {
                 }
                 // Декодеру нужны данные: читаем следующий пакет видеопотока.
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
-                // Декодер опустошён и достигнут конец потока — это штатный конец.
+                // Декодер опустошён и достигнут конец потока — штатный конец.
                 Err(ffmpeg::Error::Eof) => return Ok(None),
-                Err(e) => return Err(format!("Проблема в декодировании кадра: {e}").into()),
+                Err(e) => return Err(VideoError::Decode(e)),
             }
 
             match self.next_video_packet()? {
@@ -473,6 +464,12 @@ impl VideoPlayer {
         }
     }
 
+    /// Перевод тиков потока в микросекунды с учётом ненулевого `start_time`.
+    fn ticks_to_micros(&self, ticks: i64) -> i64 {
+        rescale_to_micros(ticks, self.time_base_num, self.time_base_den)
+            .saturating_sub(self.start_time_micros)
+    }
+
     /// Прочитать следующий пакет, принадлежащий нашему видеопотоку.
     fn next_video_packet(&mut self) -> Result<Option<Packet>, VideoError> {
         for (stream, packet) in self.input.packets() {
@@ -486,9 +483,7 @@ impl VideoPlayer {
 
 /// Копирует данные RGB24-кадра в DynamicImage с учётом stride (linesize)
 /// строки, который может быть больше `width * 3`.
-fn rgb_frame_to_dynamic_image(
-    frame: &VideoFrame,
-) -> Result<DynamicImage, VideoError> {
+fn rgb_frame_to_dynamic_image(frame: &VideoFrame) -> Result<DynamicImage, VideoError> {
     let width = frame.width();
     let height = frame.height();
     let stride = frame.stride(0);

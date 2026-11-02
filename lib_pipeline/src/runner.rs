@@ -9,7 +9,7 @@ use lib_cv::reconstruction::{
     track_points_optical_flow_all, triangulate_points_multiple, undistort_points,
 };
 use lib_cv::video::{Advance, VideoPlayer};
-use log::{error, info, warn};
+use log::{info, warn};
 use std::path::Path;
 use vision_calibration::core::{CorrespondenceView, NoMeta, RigView};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
@@ -25,25 +25,60 @@ use crate::config::{CalibrationConfig, ReconstructionConfig};
 struct SampleGrid {
     step_micros: i64,
     offsets_micros: Vec<i64>,
-    tolerance_micros: i64,
+    tolerances_micros: Vec<i64>,
 }
 
 impl SampleGrid {
-    fn new(frame_step: u64, fps: f32, offsets_seconds: impl IntoIterator<Item = f64>) -> Self {
-        let fps = if fps > 0.0 { fps } else { 30.0 };
-        let frame_interval = (1e6 / fps as f64) as i64;
-        Self {
-            step_micros: frame_interval * frame_step.max(1) as i64,
+    /// Шаг берётся от **минимальной** частоты: иначе у более медленной камеры
+    /// цель попадает между её кадрами и половина сэмплов теряется.
+    fn new(
+        frame_step: u64,
+        fps_per_camera: &[f32],
+        offsets_seconds: impl IntoIterator<Item = f64>,
+    ) -> Result<Self, String> {
+        let mut min_fps = f32::INFINITY;
+        for fps in fps_per_camera {
+            if *fps > 0.0 && *fps < min_fps {
+                min_fps = *fps;
+            }
+        }
+        if !min_fps.is_finite() || min_fps <= 0.0 {
+            return Err("Не удалось определить частоту кадров хотя бы одной камеры".into());
+        }
+        let frame_interval = (1e6 / min_fps as f64) as i64;
+        if frame_interval <= 0 {
+            return Err("Некорректная частота кадров".into());
+        }
+        let step_micros = frame_interval * frame_step.max(1) as i64;
+        if step_micros <= 0 {
+            return Err("Шаг выборки получился нулевым".into());
+        }
+        Ok(Self {
+            step_micros,
             offsets_micros: offsets_seconds
                 .into_iter()
                 .map(|s| (s * 1e6) as i64)
                 .collect(),
-            tolerance_micros: frame_interval / 2,
-        }
+            // Допуск — полкадра своей камеры: у медленной он больше.
+            tolerances_micros: fps_per_camera
+                .iter()
+                .map(|f| {
+                    if *f > 0.0 {
+                        (0.5e6 / *f as f64) as i64
+                    } else {
+                        frame_interval / 2
+                    }
+                })
+                .collect(),
+        })
     }
 
     fn target(&self, sample: u64, camera: usize) -> i64 {
         self.offsets_micros[camera] + self.step_micros * sample as i64
+    }
+
+    fn tolerance(&self, camera: usize) -> i64 {
+        self.tolerances_micros[camera]
     }
 }
 
@@ -80,11 +115,15 @@ pub fn run_calibration(
     // 16.1/16.2: порядок камер, identity и совпадение разрешения.
     check_camera_inputs(&video_players, config.cameras.iter().map(|c| c.video_path.clone()))?;
 
-    // Переходим к офсетам выбранным на шаге с выравниванием видео
-    for (i, player) in video_players.iter_mut().enumerate() {
-        if let Err(e) = player.seek_to_time(config.cameras[i].start_time_in_seconds) {
-            error!("Ошибка перехода к офсету: {}", e);
-            return Err(format!("Проблема при переходе к офсету камеры {i}: {e}"));
+    // Офсеты применяются через временную сетку ниже; здесь только проверяем,
+    // что они не выходят за пределы клипа.
+    for (i, camera) in config.cameras.iter().enumerate() {
+        let duration = video_players[i].length_in_seconds();
+        if camera.start_time_in_seconds < 0.0 || camera.start_time_in_seconds >= duration {
+            return Err(format!(
+                "Офсет камеры {i} ({:.3} с) вне длительности клипа ({:.3} с)",
+                camera.start_time_in_seconds, duration
+            ));
         }
     }
 
@@ -92,15 +131,12 @@ pub fn run_calibration(
         .iter()
         .map(|p| p.length_in_seconds())
         .fold(f64::INFINITY, f64::min);
-    let reference_fps = video_players
-        .iter()
-        .map(|p| p.nominal_fps())
-        .fold(0.0f32, f32::max);
+    let fps_per_camera: Vec<f32> = video_players.iter().map(|p| p.nominal_fps()).collect();
     let grid = SampleGrid::new(
         config.frame_step,
-        reference_fps,
+        &fps_per_camera,
         config.cameras.iter().map(|c| c.start_time_in_seconds),
-    );
+    )?;
 
     // Кадры выбираются по PTS-сетке: все камеры берут кадр, ближайший к одному
     // и тому же моменту времени. Сэмпл принимается только целиком.
@@ -113,7 +149,7 @@ pub fn run_calibration(
         let mut ended = false;
         for (cam, player) in video_players.iter_mut().enumerate() {
             match player
-                .frame_nearest(grid.target(sample, cam), grid.tolerance_micros)
+                .frame_nearest(grid.target(sample, cam), grid.tolerance(cam))
                 .map_err(|e| e.to_string())?
             {
                 Advance::Frame { .. } => cams_imgs.push(player.dynamic_image().to_luma8()),
@@ -223,15 +259,46 @@ pub fn run_reconstruction(
     // 16.1/16.2: порядок камер, identity и совпадение разрешения.
     check_camera_inputs(&players, config.cameras.iter().map(|c| c.video_path.clone()))?;
 
-    // Применяем смещения времени
-    for (player, cam) in players.iter_mut().zip(&config.cameras) {
-        player
-            .seek_to_time(cam.start_time_in_seconds)
-            .map_err(|e| e.to_string())?;
+    // Офсеты применяются через временную сетку ниже; здесь только проверяем
+    // их допустимость (кадр 0 берётся уже по сетке).
+    for (i, camera) in config.cameras.iter().enumerate() {
+        let duration = players[i].length_in_seconds();
+        if camera.start_time_in_seconds < 0.0 || camera.start_time_in_seconds >= duration {
+            return Err(format!(
+                "Офсет камеры {i} ({:.3} с) вне длительности клипа ({:.3} с)",
+                camera.start_time_in_seconds, duration
+            ));
+        }
     }
 
+    // --- Сетка выборки (нужна уже для кадра 0) ---
+    let duration_seconds = players
+        .iter()
+        .map(|p| p.length_in_seconds())
+        .fold(f64::INFINITY, f64::min);
+    let fps_per_camera: Vec<f32> = players.iter().map(|p| p.nominal_fps()).collect();
+    let grid = SampleGrid::new(
+        config.params.frame_step,
+        &fps_per_camera,
+        config.cameras.iter().map(|c| c.start_time_in_seconds),
+    )?;
+
     // --- Первый кадр: SIFT + matching ---
-    let first_frames: Vec<_> = players.iter().map(|p| p.dynamic_image().clone()).collect();
+    let mut first_frames = Vec::with_capacity(players.len());
+    for (cam, player) in players.iter_mut().enumerate() {
+        match player
+            .frame_nearest(grid.target(0, cam), grid.tolerance(cam))
+            .map_err(|e| e.to_string())?
+        {
+            Advance::Frame { .. } => first_frames.push(player.dynamic_image().clone()),
+            Advance::Gap { .. } => {
+                return Err(format!("Кадр 0 камеры {cam} не найден (гэп во времени)"))
+            }
+            Advance::EndOfStream => {
+                return Err(format!("Клип камеры {cam} пуст"))
+            }
+        }
+    }
 
     let (all_matches, all_keypoints) = match_with_epipolar_constraint(
         &first_frames,
@@ -316,16 +383,6 @@ pub fn run_reconstruction(
     // Кадры берутся по общей временной сетке: все камеры — ближайший к одному
     // и тому же моменту кадр (см. `SampleGrid`). Раньше камеры двигались
     // независимыми `rewind_forward(frame_step)`, что на VFR расходилось.
-    let duration_seconds = players
-        .iter()
-        .map(|p| p.length_in_seconds())
-        .fold(f64::INFINITY, f64::min);
-    let reference_fps = players.iter().map(|p| p.nominal_fps()).fold(0.0f32, f32::max);
-    let grid = SampleGrid::new(
-        config.params.frame_step,
-        reference_fps,
-        config.cameras.iter().map(|c| c.start_time_in_seconds),
-    );
     let mut frame_idx: usize = 1;
     let mut empty_frames: usize = 0;
     let mut skipped_gap: usize = 0;
@@ -337,7 +394,7 @@ pub fn run_reconstruction(
         let mut ended = false;
         for (cam, player) in players.iter_mut().enumerate() {
             match player
-                .frame_nearest(grid.target(sample, cam), grid.tolerance_micros)
+                .frame_nearest(grid.target(sample, cam), grid.tolerance(cam))
                 .map_err(|e| e.to_string())?
             {
                 Advance::Frame { .. } => curr_frames.push(player.dynamic_image().clone()),
@@ -423,12 +480,33 @@ pub fn run_reconstruction(
         frame_idx += 1;
 
         if duration_seconds.is_finite() && duration_seconds > 0.0 {
-            let t = (players[0].current_pts_micros().unwrap_or(0) as f64 / 1e6) / duration_seconds;
-            on_progress(t.clamp(0.0, 1.0) as f32);
+            let offset = grid.offsets_micros[0];
+            let span = (duration_seconds * 1e6 - offset as f64).max(1.0);
+            let done = players[0]
+                .current_pts_micros()
+                .map(|p| (p - offset) as f64)
+                .unwrap_or(0.0);
+            on_progress((done / span).clamp(0.0, 1.0) as f32);
         }
         // Явного break здесь нет: цикл завершается, когда rewind_forward
         // упрётся в конец видео (7.8), и последний сэмпл уже обработан.
     }
+
+    if frame_idx <= 1 && skipped_gap > 0 {
+        return Err(format!(
+            "Ни одного общего сэмпла: все {skipped_gap} целей попали в разрывы времени (N9)"
+        ));
+    }
+    let total_targets = frame_idx + skipped_gap;
+    if total_targets > 0 && skipped_gap as f64 / total_targets as f64 > 0.05 {
+        warn!(
+            "Пропущено {} из {} сэмплов по разрывам времени ({:.1}%)",
+            skipped_gap,
+            total_targets,
+            100.0 * skipped_gap as f64 / total_targets as f64
+        );
+    }
+    on_progress(1.0);
 
     if empty_frames > 0 {
         warn!(
