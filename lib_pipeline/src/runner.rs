@@ -8,7 +8,7 @@ use lib_cv::reconstruction::{
     match_with_epipolar_constraint, min_visible_match_set, save_point_cloud,
     triangulate_points_multiple, undistort_points,
 };
-use lib_cv::tracking::{Track, TrackTable, build_pyramids, track_from_anchor};
+use lib_cv::tracking::{Track, TrackLosses, TrackTable, build_pyramids, track_from_anchor};
 use lib_cv::video::{Advance, VideoError, VideoPlayer};
 use log::{debug, info, warn};
 use nalgebra::Point2;
@@ -542,6 +542,8 @@ pub fn run_reconstruction(
         .collect();
     info!("Сидов на якоре: {}", tracks.len());
     let mut table = TrackTable::new();
+    // Копилка причин отказа LK: без неё «трек пропал» — это факт без причины.
+    let mut total_losses = TrackLosses::default();
     for track in &tracks {
         table.push(track, 0, Some(first_pts_micros));
     }
@@ -597,7 +599,7 @@ pub fn run_reconstruction(
             .map(|cam| active.iter().map(|&i| tracks[i].predicted[cam]).collect())
             .collect();
 
-        let outcomes = track_from_anchor(
+        let (outcomes, losses) = track_from_anchor(
             &anchor_pyramids,
             &curr_pyramids,
             &anchor_points,
@@ -607,6 +609,7 @@ pub fn run_reconstruction(
             config.params.anchor_fb_threshold_px,
             config.params.anchor_lk_error_max,
         );
+        total_losses.merge(&losses);
 
         for (k, &i) in active.iter().enumerate() {
             let outcome = &outcomes[k];
@@ -682,9 +685,10 @@ pub fn run_reconstruction(
         }
 
         debug!(
-            "сэмпл {frame_idx}: живых {}, мёртвых {}",
+            "сэмпл {frame_idx}: живых {}, мёртвых {}; {}",
             tracks.iter().filter(|t| t.state.is_live()).count(),
             tracks.iter().filter(|t| t.state.is_dead()).count(),
+            losses.summary(),
         );
         frame_idx += 1;
 
@@ -703,6 +707,7 @@ pub fn run_reconstruction(
     }
     log_skew_stats(&mut skews);
 
+    info!("Причины потерь треков: {}", total_losses.summary());
     let alive = tracks.iter().filter(|t| t.state.is_live()).count();
     info!(
         "Треки: всего {}, живых {}, мёртвых {}; строк в таблице {}",

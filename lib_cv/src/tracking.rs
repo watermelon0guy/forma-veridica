@@ -111,6 +111,110 @@ pub struct TrackOutcome {
     pub ok: bool,
 }
 
+/// Границы корзин гистограмм: значение попадает в корзину первой границы,
+/// которая его строго больше; последняя корзина — «больше всех границ».
+const FB_EDGES: [f32; 6] = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
+const ERROR_EDGES: [f32; 6] = [2.0, 5.0, 10.0, 20.0, 30.0, 60.0];
+const BUCKETS: usize = 7;
+
+fn bucket(value: f32, edges: &[f32; 6]) -> usize {
+    edges.iter().position(|&edge| value < edge).unwrap_or(BUCKETS - 1)
+}
+
+/// Коды причины отказа измерения (трек × камера).
+const REASON_NONE: u8 = 0;
+const REASON_FORWARD: u8 = 1;
+const REASON_BACKWARD: u8 = 2;
+const REASON_FB: u8 = 3;
+const REASON_ERROR: u8 = 4;
+
+/// Во что упирается LK: счётчики за шаг.
+///
+/// Без них «трек пропал» не отвечает на вопрос «почему», а чинить гейты
+/// приходится наугад: остаток LK, fb и статусы проходов срабатывают на
+/// совершенно разных вещах (шум текстуры, размытие, смена экспозиции).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TrackLosses {
+    /// Сколько измерений сделано (трек × камера).
+    pub measurements: usize,
+    /// Прямой проход не дошёл до `Tracked`.
+    pub forward_lost: usize,
+    /// Обратный проход не дошёл до `Tracked`.
+    pub backward_lost: usize,
+    /// Невязка прямой-обратной проверки больше порога.
+    pub fb_over: usize,
+    /// Остаток LK больше порога.
+    pub error_over: usize,
+    /// Трек погиб из-за требования «измерен во всех камерах».
+    pub partial_cameras: usize,
+    /// (измерений, провалов) по камерам — чтобы видеть, слабее ли одна оптика.
+    pub by_camera: [(usize, usize); 4],
+    /// Гистограмма fb по всем измерениям.
+    pub fb_hist: [usize; BUCKETS],
+    /// Гистограмма остатка LK по всем измерениям.
+    pub error_hist: [usize; BUCKETS],
+}
+
+impl TrackLosses {
+    /// Сложить счётчики (для накопления по сэмплам).
+    pub fn merge(&mut self, other: &Self) {
+        self.measurements += other.measurements;
+        self.forward_lost += other.forward_lost;
+        self.backward_lost += other.backward_lost;
+        self.fb_over += other.fb_over;
+        self.error_over += other.error_over;
+        self.partial_cameras += other.partial_cameras;
+        for (dst, src) in self.by_camera.iter_mut().zip(other.by_camera.iter()) {
+            dst.0 += src.0;
+            dst.1 += src.1;
+        }
+        for (dst, src) in self.fb_hist.iter_mut().zip(other.fb_hist.iter()) {
+            *dst += src;
+        }
+        for (dst, src) in self.error_hist.iter_mut().zip(other.error_hist.iter()) {
+            *dst += src;
+        }
+    }
+
+    fn hist_line(hist: &[usize; BUCKETS], edges: &[f32; 6]) -> String {
+        let mut line = String::new();
+        for (i, &edge) in edges.iter().enumerate() {
+            let _ = write!(line, " ≤{edge}:{}", hist[i]);
+        }
+        let _ = write!(line, " >{}:{}", edges[edges.len() - 1], hist[BUCKETS - 1]);
+        line
+    }
+
+    fn cameras_line(by_camera: &[(usize, usize); 4]) -> String {
+        let mut line = String::new();
+        for (cam, &(measured, failed)) in by_camera.iter().enumerate() {
+            if measured == 0 {
+                continue;
+            }
+            let share = 100.0 * failed as f64 / measured as f64;
+            let _ = write!(line, " кам{cam}: {failed}/{measured} ({share:.1}%)");
+        }
+        line
+    }
+
+    /// Однострочная сводка для лога.
+    pub fn summary(&self) -> String {
+        format!(
+            "измерений {}, провал: статус вперёд {}, назад {}, fb {}, остаток LK {}, \
+             частично по камерам {}; fb{}\u{2009}; остаток{}; провалы по камерам:{}",
+            self.measurements,
+            self.forward_lost,
+            self.backward_lost,
+            self.fb_over,
+            self.error_over,
+            self.partial_cameras,
+            Self::hist_line(&self.fb_hist, &FB_EDGES),
+            Self::hist_line(&self.error_hist, &ERROR_EDGES),
+            Self::cameras_line(&self.by_camera),
+        )
+    }
+}
+
 /// Прогнать LK **от предыдущего сэмпла** к текущему с предсказанием, затем
 /// обратно для проверки согласованности.
 ///
@@ -127,9 +231,10 @@ pub fn track_from_anchor(
     iterations: usize,
     fb_threshold_px: f32,
     max_lk_error: f32,
-) -> Vec<TrackOutcome> {
+) -> (Vec<TrackOutcome>, TrackLosses) {
     let num_cameras = anchor_pyramids.len().min(current_pyramids.len());
     let count = anchor_points.first().map(|p| p.len()).unwrap_or(0);
+    let mut losses = TrackLosses::default();
     let mut outcomes: Vec<TrackOutcome> = (0..count)
         .map(|_| TrackOutcome {
             pos: [Point2::new(0.0, 0.0); 2],
@@ -139,10 +244,11 @@ pub fn track_from_anchor(
         })
         .collect();
     if count == 0 {
-        return outcomes;
+        return (outcomes, losses);
     }
     // Общая проверка: трек жив, только если он измерен ВО ВСЕХ камерах.
     let mut per_camera_ok = vec![true; count];
+    let mut failed_cameras = vec![0usize; count];
 
     for cam in 0..num_cameras {
         let Some(anchor) = anchor_points.get(cam) else {
@@ -188,23 +294,54 @@ pub fn track_from_anchor(
             outcome.pos[cam] = Point2::new(f.pos.0 as f64, f.pos.1 as f64);
             outcome.fb_px[cam] = fb;
             outcome.error[cam] = f.error;
+            losses.measurements += 1;
+            if let Some(entry) = losses.by_camera.get_mut(cam) {
+                entry.0 += 1;
+            }
+            losses.fb_hist[bucket(fb, &FB_EDGES)] += 1;
+            losses.error_hist[bucket(f.error, &ERROR_EDGES)] += 1;
+
             // Остаток LK — единственный признак, который реагирует на поворот
-            // текстуры; fb при этом остаётся маленьким.
+            // текстуры; fb при этом остаётся маленьким. Порядок проверок задаёт
+            // приоритет причины: первая сработавшая и считается виновной.
             let error_ok = max_lk_error <= 0.0 || f.error <= max_lk_error;
-            let ok = f.status == TrackStatus::Tracked
-                && b.status == TrackStatus::Tracked
-                && fb <= fb_threshold_px
-                && error_ok;
-            if !ok {
+            let reason = if f.status != TrackStatus::Tracked {
+                REASON_FORWARD
+            } else if b.status != TrackStatus::Tracked {
+                REASON_BACKWARD
+            } else if fb > fb_threshold_px {
+                REASON_FB
+            } else if !error_ok {
+                REASON_ERROR
+            } else {
+                REASON_NONE
+            };
+            match reason {
+                REASON_FORWARD => losses.forward_lost += 1,
+                REASON_BACKWARD => losses.backward_lost += 1,
+                REASON_FB => losses.fb_over += 1,
+                REASON_ERROR => losses.error_over += 1,
+                _ => {}
+            }
+            if reason != REASON_NONE {
                 per_camera_ok[i] = false;
+                failed_cameras[i] += 1;
+                if let Some(entry) = losses.by_camera.get_mut(cam) {
+                    entry.1 += 1;
+                }
             }
         }
     }
 
     for (i, outcome) in outcomes.iter_mut().enumerate() {
         outcome.ok = per_camera_ok[i] && num_cameras == anchor_points.len();
+        // Частичный провал: в одной камере измерено, в другой нет — трек всё
+        // равно гибнет, но причина другая, и её надо видеть отдельно.
+        if !outcome.ok && failed_cameras[i] > 0 && failed_cameras[i] < num_cameras {
+            losses.partial_cameras += 1;
+        }
     }
-    outcomes
+    (outcomes, losses)
 }
 
 /// Пишет таблицу треков в CSV. Это главный артефакт прогона: строка на
@@ -317,6 +454,40 @@ mod tests {
         // Координаты остаются последним измерением — выдумывать их нельзя.
         assert_eq!(track.current[0], point(7.0, 8.0));
         assert_eq!(track.predicted[0], point(7.0, 8.0));
+    }
+
+    #[test]
+    fn histograms_follow_the_edges() {
+        // Граница — строгое неравенство: ровно 1.0 px уже «больше порога 1.0».
+        assert_eq!(bucket(0.05, &FB_EDGES), 0);
+        assert_eq!(bucket(0.1, &FB_EDGES), 1);
+        assert_eq!(bucket(0.99, &FB_EDGES), 3);
+        assert_eq!(bucket(1.0, &FB_EDGES), 4);
+        assert_eq!(bucket(5.0, &FB_EDGES), 6);
+        assert_eq!(bucket(f32::INFINITY, &FB_EDGES), 6);
+    }
+
+    #[test]
+    fn losses_merge_adds_every_counter() {
+        let mut total = TrackLosses::default();
+        let one = TrackLosses {
+            measurements: 3,
+            fb_over: 1,
+            error_over: 2,
+            partial_cameras: 1,
+            fb_hist: [1, 0, 0, 0, 0, 0, 2],
+            error_hist: [0, 1, 0, 0, 0, 2, 0],
+            ..TrackLosses::default()
+        };
+        total.merge(&one);
+        total.merge(&one);
+        assert_eq!(total.measurements, 6);
+        assert_eq!(total.fb_over, 2);
+        assert_eq!(total.error_over, 4);
+        assert_eq!(total.partial_cameras, 2);
+        assert_eq!(total.fb_hist[0], 2);
+        assert_eq!(total.fb_hist[6], 4);
+        assert_eq!(total.error_hist[5], 4);
     }
 
     #[test]
