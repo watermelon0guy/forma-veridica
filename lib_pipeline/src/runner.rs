@@ -6,10 +6,12 @@ use lib_cv::reconstruction::{
     MatchOptions, PointCloud, add_color_to_point_cloud, filter_matches_by_epipolar,
     filter_point_cloud_by_confidence, gather_points_2d_from_matches,
     match_with_epipolar_constraint, min_visible_match_set, save_point_cloud,
-    track_points_optical_flow_all, triangulate_points_multiple, undistort_points,
+    triangulate_points_multiple, undistort_points,
 };
+use lib_cv::tracking::{Track, TrackTable, build_pyramids, track_from_anchor};
 use lib_cv::video::{Advance, VideoError, VideoPlayer};
 use log::{debug, info, warn};
+use nalgebra::Point2;
 use std::path::Path;
 use vision_calibration::core::{CorrespondenceView, NoMeta, RigView};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
@@ -90,7 +92,10 @@ impl SamplePlan {
 enum SampleOutcome {
     Sample {
         images: Vec<image::DynamicImage>,
+        /// Скос между камерами на этом сэмпле.
         skew_micros: i64,
+        /// PTS кадра опорной камеры.
+        pts_micros: i64,
     },
     Gap {
         reason: String,
@@ -164,6 +169,7 @@ fn next_sample(players: &mut [VideoPlayer], plan: &SamplePlan) -> Result<SampleO
     Ok(SampleOutcome::Sample {
         images,
         skew_micros,
+        pts_micros: t_ref,
     })
 }
 
@@ -285,6 +291,7 @@ pub fn run_calibration(
             SampleOutcome::Sample {
                 images,
                 skew_micros,
+                ..
             } => {
                 skews.push(skew_micros);
                 let cams_imgs: Vec<image::GrayImage> =
@@ -426,12 +433,15 @@ pub fn run_reconstruction(
 
     // --- Первый кадр ---
     let mut skews: Vec<i64> = Vec::new();
+    let mut first_pts_micros: Option<i64> = None;
     let first_frames = match next_sample(&mut players, &plan)? {
         SampleOutcome::Sample {
             images,
             skew_micros,
+            pts_micros,
         } => {
             skews.push(skew_micros);
+            first_pts_micros = Some(pts_micros);
             images
         }
         SampleOutcome::Gap { reason } => return Err(format!("Кадр 0 недоступен: {reason}")),
@@ -518,6 +528,28 @@ pub fn run_reconstruction(
     )
     .map_err(|e| e.to_string())?;
 
+    // --- Якорь треков: кадр 0 ---
+    // Трекинг идёт от якоря с предсказанием, а не цепочкой «кадр→кадр»:
+    // ошибка не копится, а идентичность точки сохраняется.
+    let anchor_gray: Vec<image::GrayImage> = first_frames.iter().map(|f| f.to_luma8()).collect();
+    let anchor_pyramids = build_pyramids(&anchor_gray, config.params.lk_pyramid_levels);
+    let mut tracks: Vec<Track> = points_2d_raw[0]
+        .iter()
+        .zip(points_2d_raw[1].iter())
+        .enumerate()
+        .map(|(i, (p0, p1))| Track::new(i as u64, [*p0, *p1]))
+        .collect();
+    info!("Сидов на якоре: {}", tracks.len());
+    let mut table = TrackTable::new();
+    let anchor_pts = first_pts_micros.unwrap_or(-1);
+    for track in &tracks {
+        table.push(track, 0, Some(anchor_pts));
+    }
+
+    let mut frame_idx: usize = 1;
+    let mut empty_frames: usize = 0;
+    let mut skipped_gap: usize = 0;
+
     if duration_seconds.is_finite() && duration_seconds > 0.0 {
         let span = (duration_seconds * 1e6 - offset_ref as f64).max(1.0);
         let done = players[reference]
@@ -527,20 +559,8 @@ pub fn run_reconstruction(
         on_progress((done / span).clamp(0.0, 1.0) as f32);
     }
 
-    // --- Готовимся к optical flow ---
-    let mut prev_frames = first_frames;
-    // Для optical flow нужны ИСКАЖЁННЫЕ координаты (трекинг по сырым кадрам)
-    let mut prev_points = points_2d_raw;
-
-    // --- Цикл по кадрам ---
-    // Ось времени — фактические кадры опорной камеры; остальные камеры дают
-    // пару с минимальным скосом.
-    let mut frame_idx: usize = 1;
-    let mut empty_frames: usize = 0;
-    let mut skipped_gap: usize = 0;
-
     loop {
-        let (curr_frames, skew_micros) = match next_sample(&mut players, &plan)? {
+        let (curr_frames, pts_micros) = match next_sample(&mut players, &plan)? {
             SampleOutcome::EndOfStream => break,
             SampleOutcome::Gap { reason } => {
                 skipped_gap += 1;
@@ -553,59 +573,77 @@ pub fn run_reconstruction(
             SampleOutcome::Sample {
                 images,
                 skew_micros,
-            } => (images, skew_micros),
+                pts_micros,
+            } => {
+                skews.push(skew_micros);
+                (images, pts_micros)
+            }
         };
-        skews.push(skew_micros);
 
-        let prev_gray: Vec<_> = prev_frames.iter().map(|f| f.to_luma8()).collect();
-        let curr_gray: Vec<_> = curr_frames.iter().map(|f| f.to_luma8()).collect();
+        let curr_gray: Vec<image::GrayImage> = curr_frames.iter().map(|f| f.to_luma8()).collect();
+        let curr_pyramids = build_pyramids(&curr_gray, config.params.lk_pyramid_levels);
 
-        let new_points_raw = track_points_optical_flow_all(
-            &prev_gray,
-            &curr_gray,
-            &prev_points,
+        let anchor_points: Vec<Vec<Point2<f64>>> = (0..num_cameras)
+            .map(|cam| tracks.iter().map(|t| t.anchor[cam]).collect())
+            .collect();
+        let predicted: Vec<Vec<Point2<f64>>> = (0..num_cameras)
+            .map(|cam| tracks.iter().map(|t| t.predicted[cam]).collect())
+            .collect();
+
+        let outcomes = track_from_anchor(
+            &anchor_pyramids,
+            &curr_pyramids,
+            &anchor_points,
+            &predicted,
             config.params.lk_window,
             config.params.lk_max_iterations,
-            config.params.lk_pyramid_levels,
+            config.params.anchor_fb_threshold_px,
         );
 
-        // Undistortion до эпиполярной фильтрации
-        let mut new_undistorted_raw: Vec<Vec<_>> = Vec::with_capacity(num_cameras);
-        for cam_i in 0..num_cameras {
-            let undist = undistort_points(&new_points_raw[cam_i], &calibration_data.cameras[cam_i]);
-            new_undistorted_raw.push(undist);
+        for (track, outcome) in tracks.iter_mut().zip(outcomes.iter()) {
+            if outcome.ok {
+                track.accept(outcome.pos, outcome.fb_px, outcome.error);
+            } else {
+                track.reject(config.params.max_lost_samples);
+            }
         }
 
-        // Эпиполярная фильтрация на неискажённых точках
-        let (new_undistorted, good_indices) = filter_matches_by_epipolar(
-            &new_undistorted_raw,
+        // Облако строится из живых треков: тождество точки важнее их числа.
+        let live: Vec<&Track> = tracks.iter().filter(|t| t.state.is_live()).collect();
+        let raw: Vec<Vec<Point2<f64>>> = (0..num_cameras)
+            .map(|cam| live.iter().map(|t| t.current[cam]).collect())
+            .collect();
+        let undistorted: Vec<Vec<Point2<f64>>> = (0..num_cameras)
+            .map(|cam| undistort_points(&raw[cam], &calibration_data.cameras[cam]))
+            .collect();
+
+        // Эпиполярный гейт остаётся: LK может уехать вдоль линии, и без него
+        // в облако попадают точки, которых нет в этой паре.
+        let (undistorted_ok, keep) = filter_matches_by_epipolar(
+            &undistorted,
             calibration_data,
             config.params.epipolar_threshold_px,
         );
-
-        // Фильтруем искажённые координаты для lookup цвета и для следующей итерации optical flow
-        let new_points: Vec<Vec<_>> = new_points_raw
-            .iter()
-            .map(|cam| good_indices.iter().map(|&i| cam[i]).collect())
+        let raw_ok: Vec<Vec<Point2<f64>>> = (0..num_cameras)
+            .map(|cam| keep.iter().map(|&i| raw[cam][i]).collect())
             .collect();
 
-        let (points_3d, binary_mask) =
-            triangulate_points_multiple(&new_undistorted, &calibration_data)
-                .map_err(|e| e.to_string())?;
+        let (points_3d, binary_mask) = triangulate_points_multiple(&undistorted_ok, &calibration_data)
+            .map_err(|e| e.to_string())?;
 
         let mut cloud = PointCloud {
             points: points_3d,
             timestamp: frame_idx,
         };
-
-        let filtered_points = apply_mask(&new_points[0], &binary_mask);
+        let filtered_points = apply_mask(&raw_ok[0], &binary_mask);
         add_color_to_point_cloud(&mut cloud, &filtered_points, &curr_frames[0]);
-
         filter_point_cloud_by_confidence(&mut cloud, config.params.min_confidence);
 
         save_point_cloud(
             &cloud,
-            &config.output_dir.join(format!("frame_{frame_idx:04}.ply")),
+            &config
+                .output_dir
+                .join(format!("frame_{frame_idx:04}.ply")),
         )
         .map_err(|e| e.to_string())?;
 
@@ -613,8 +651,12 @@ pub fn run_reconstruction(
             empty_frames += 1;
         }
 
-        prev_frames = curr_frames;
-        prev_points = new_points;
+        for track in &tracks {
+            if !track.state.is_dead() {
+                table.push(track, frame_idx as u64, Some(pts_micros));
+            }
+        }
+
         frame_idx += 1;
 
         if duration_seconds.is_finite() && duration_seconds > 0.0 {
@@ -632,6 +674,22 @@ pub fn run_reconstruction(
     }
     log_skew_stats(&mut skews);
 
+    let alive = tracks.iter().filter(|t| t.state.is_live()).count();
+    let lost = tracks
+        .iter()
+        .filter(|t| matches!(t.state, lib_cv::tracking::TrackState::Lost(_)))
+        .count();
+    info!(
+        "Треки: всего {}, живых {}, потерянных {}, мёртвых {}; строк в таблице {}",
+        tracks.len(),
+        alive,
+        lost,
+        tracks.len() - alive - lost,
+        table.len()
+    );
+    table
+        .write_to(&config.output_dir.join("tracks.csv"))
+        .map_err(|e| format!("Не удалось записать таблицу треков: {e}"))?;
     if frame_idx <= 1 && skipped_gap > 0 {
         return Err(format!(
             "Ни одного общего сэмпла: все {skipped_gap} целей попали в разрывы времени (N9)"

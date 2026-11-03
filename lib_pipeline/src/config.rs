@@ -16,6 +16,14 @@ fn default_seed_band_px() -> f64 {
     3.0
 }
 
+fn default_anchor_fb_threshold_px() -> f32 {
+    1.0
+}
+
+fn default_max_lost_samples() -> u32 {
+    10
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalibrationConfig {
     pub cameras: Vec<CameraConfig>,
@@ -169,6 +177,12 @@ pub struct ReconstructionParams {
     /// Полуширина полосы для приёмки СИДА при матчинге, px.
     #[serde(default = "default_seed_band_px")]
     pub seed_band_px: f64,
+    /// Порог прямой-обратной проверки LK, px.
+    #[serde(default = "default_anchor_fb_threshold_px")]
+    pub anchor_fb_threshold_px: f32,
+    /// Сколько подряд провалов LK переживает трек до состояния Dead.
+    #[serde(default = "default_max_lost_samples")]
+    pub max_lost_samples: u32,
     /// Коридор глубин по оси камеры 0, мм. 0 в обоих полях — выключено.
     #[serde(default)]
     pub depth_min_mm: f64,
@@ -188,6 +202,8 @@ impl Default for ReconstructionParams {
             max_pair_skew_ms: default_max_pair_skew_ms(),
             epipolar_threshold_px: 15.0,
             seed_band_px: default_seed_band_px(),
+            anchor_fb_threshold_px: default_anchor_fb_threshold_px(),
+            max_lost_samples: default_max_lost_samples(),
             depth_min_mm: 0.0,
             depth_max_mm: 0.0,
             lk_window: 13,

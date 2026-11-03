@@ -8,6 +8,7 @@ image = { workspace = true }
 log = { workspace = true }
 lib_cv = { path = "../lib_cv" }
 vision-calibration = { workspace = true }
+nalgebra = { workspace = true }
 calib-targets = { workspace = true }
 serde_yml = { workspace = true }
 serde = { workspace = true }

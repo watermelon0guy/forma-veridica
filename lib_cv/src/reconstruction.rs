@@ -885,6 +885,8 @@ pub fn match_with_epipolar_constraint(
         let mut killed_band = 0usize;
         let mut killed_depth = 0usize;
         let mut killed_ratio = 0usize;
+        let mut killed_singleton = 0usize;
+        let widened_band_px = epipolar_threshold_px * 5.0;
 
         for (cam_idx, desc) in cam_descriptors.iter().enumerate() {
             let neighbors = ref_tree
@@ -893,9 +895,6 @@ pub fn match_with_epipolar_constraint(
             // Filter by epipolar distance
             let p1 = undistorted_kps[cam_i][cam_idx];
             let mut candidates: Vec<(usize, f32)> = Vec::new();
-            // Глобальный второй сосед: Lowe-тест должен сравнивать с ним, а не
-            // со вторым выжившим в полосе — иначе тест мягче задуманного.
-            let global_second = neighbors.get(1).map(|n| n.distance);
             for n in &neighbors {
                 let ref_idx = n.item as usize;
                 let p0 = undistorted_kps[0][ref_idx];
@@ -922,8 +921,10 @@ pub fn match_with_epipolar_constraint(
             candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
             if candidates.len() >= 2 {
-                let second = global_second.unwrap_or(candidates[1].1);
-                if candidates[0].1 < ratio_threshold * second {
+                // Второй ближайший ИЗ ВЫЖИВШИХ в полосе: при порядке
+                // «геометрия → дескриптор» глобальный второй сосед часто лежит
+                // вне полосы, и сравнение с ним отбрасывало верные пары.
+                if candidates[0].1 < ratio_threshold * candidates[1].1 {
                     cam_matches.push(FeatureMatch {
                         ref_idx: candidates[0].0,
                         cam_idx,
@@ -933,12 +934,29 @@ pub fn match_with_epipolar_constraint(
                     killed_ratio += 1;
                 }
             } else if candidates.len() == 1 {
-                // Singleton принимается без проверки дескриптора (11.2) —
-                // при узкой полосе это магистраль, а не край.
+                // Singleton — при узкой полосе это МАГИСТРАЛЬ (99% принятых пар),
+                // а не край. Второго кандидата ищем в расширенной полосе: если
+                // и там его нет, пара принимается, иначе нужен Lowe-тест.
+                let (ref_idx, distance) = candidates[0];
+                let p0 = undistorted_kps[0][ref_idx];
+                let mut runner_up = f32::INFINITY;
+                for n in &neighbors {
+                    if n.item as usize == ref_idx {
+                        continue;
+                    }
+                    let q0 = undistorted_kps[0][n.item as usize];
+                    if epipolar_distance(&f, &q0, &p1) < widened_band_px {
+                        runner_up = runner_up.min(n.distance);
+                    }
+                }
+                if !(distance < ratio_threshold * runner_up) {
+                    killed_singleton += 1;
+                    continue;
+                }
                 cam_matches.push(FeatureMatch {
-                    ref_idx: candidates[0].0,
+                    ref_idx,
                     cam_idx,
-                    distance: candidates[0].1,
+                    distance,
                 });
             }
         }
@@ -953,7 +971,7 @@ pub fn match_with_epipolar_constraint(
         cam_matches.dedup_by(|later, earlier| later.ref_idx == earlier.ref_idx);
 
         debug!(
-            "Камера 0 → {cam_i}: {} пар из {} запросов (отсечено полосой {killed_band}, коридором {killed_depth}, ratio {killed_ratio})",
+            "Камера 0 → {cam_i}: {} пар из {} запросов (пар-кандидатов отсечено полосой {killed_band}, коридором {killed_depth}; запросов: ratio {killed_ratio}, singleton без подтверждения {killed_singleton})",
             cam_matches.len(),
             cam_descriptors.len()
         );
