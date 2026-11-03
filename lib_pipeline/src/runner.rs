@@ -674,6 +674,12 @@ pub fn run_reconstruction(
             }
         }
 
+        debug!(
+            "сэмпл {frame_idx}: живых {}, потерянных {}, мёртвых {}",
+            tracks.iter().filter(|t| t.state.is_live()).count(),
+            tracks.iter().filter(|t| matches!(t.state, lib_cv::tracking::TrackState::Lost(_))).count(),
+            tracks.iter().filter(|t| t.state.is_dead()).count(),
+        );
         frame_idx += 1;
 
         if duration_seconds.is_finite() && duration_seconds > 0.0 {
