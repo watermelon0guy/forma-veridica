@@ -4,32 +4,26 @@ use calib_targets::printable::CharucoTargetSpec;
 use lib_cv::calibration::{DatasetParams, DetectionParams, SolverParams};
 use serde::{Deserialize, Serialize};
 
-fn default_pair_search_frames() -> f64 {
-    1.5
+
+
+
+
+/// Параметры спаривания кадров камер по времени.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SamplingParams {
+    /// Радиус поиска пары кадров второй камеры, в кадрах номинальной частоты.
+    pub pair_search_frames: f64,
+    /// Порог приёмки пары по скосу времени между кадрами, мс.
+    pub max_pair_skew_ms: f64,
 }
 
-fn default_max_pair_skew_ms() -> f64 {
-    25.0
-}
-
-fn default_seed_band_px() -> f64 {
-    3.0
-}
-
-fn default_seed_ratio() -> f32 {
-    0.5625
-}
-
-fn default_anchor_fb_threshold_px() -> f32 {
-    1.0
-}
-
-fn default_max_lost_samples() -> u32 {
-    10
-}
-
-fn default_anchor_lk_error_max() -> f32 {
-    30.0
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            pair_search_frames: 1.5,
+            max_pair_skew_ms: 25.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,12 +31,9 @@ pub struct CalibrationConfig {
     pub cameras: Vec<CameraConfig>,
     pub output_path: PathBuf,
     pub frame_step: u64,
-    /// Радиус поиска пары кадров второй камеры, в кадрах номинальной частоты.
-    #[serde(default = "default_pair_search_frames")]
-    pub pair_search_frames: f64,
-    /// Порог приёмки пары по скосу времени между кадрами камер, мс.
-    #[serde(default = "default_max_pair_skew_ms")]
-    pub max_pair_skew_ms: f64,
+    /// Как спаривать кадры камер по времени.
+    #[serde(default)]
+    pub sampling: SamplingParams,
     pub charuco_board: CharucoTargetSpec,
     pub detection: DetectionParams,
     pub dataset: DatasetParams,
@@ -74,8 +65,7 @@ impl CalibrationConfig {
             cameras: Vec::new(),
             output_path: PathBuf::default(),
             frame_step: 5,
-            pair_search_frames: default_pair_search_frames(),
-            max_pair_skew_ms: default_max_pair_skew_ms(),
+            sampling: SamplingParams::default(),
         }
     }
 
@@ -88,11 +78,11 @@ impl CalibrationConfig {
             return Err("frame_step должен быть больше нуля".to_owned());
         }
 
-        if !(self.pair_search_frames > 0.0) || !self.pair_search_frames.is_finite() {
+        if !(self.sampling.pair_search_frames > 0.0) || !self.sampling.pair_search_frames.is_finite() {
             return Err("pair_search_frames должен быть положительным числом".to_owned());
         }
 
-        if !(self.max_pair_skew_ms > 0.0) || !self.max_pair_skew_ms.is_finite() {
+        if !(self.sampling.max_pair_skew_ms > 0.0) || !self.sampling.max_pair_skew_ms.is_finite() {
             return Err("max_pair_skew_ms должен быть положительным числом".to_owned());
         }
 
@@ -172,35 +162,26 @@ impl Default for ReconstructionConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReconstructionParams {
     pub frame_step: u64,
-    /// Радиус поиска пары кадров второй камеры, в кадрах номинальной частоты.
-    #[serde(default = "default_pair_search_frames")]
-    pub pair_search_frames: f64,
-    /// Порог приёмки пары по скосу времени между кадрами камер, мс.
-    #[serde(default = "default_max_pair_skew_ms")]
-    pub max_pair_skew_ms: f64,
+    /// Как спаривать кадры камер по времени.
+    #[serde(default)]
+    pub sampling: SamplingParams,
     /// Порог эпиполярной фильтрации при трекинге (LK), px.
     pub epipolar_threshold_px: f64,
     /// Порог Lowe-ratio для приёмки сида, по КВАДРАТАМ расстояний (0.5625 = 0.75²).
-    #[serde(default = "default_seed_ratio")]
     pub seed_ratio: f32,
     /// Полуширина полосы для приёмки СИДА при матчинге, px.
-    #[serde(default = "default_seed_band_px")]
     pub seed_band_px: f64,
     /// Порог прямой-обратной проверки LK, px.
-    #[serde(default = "default_anchor_fb_threshold_px")]
     pub anchor_fb_threshold_px: f32,
     /// Порог среднего фотометрического остатка LK; 0 — выключено.
-    #[serde(default = "default_anchor_lk_error_max")]
     pub anchor_lk_error_max: f32,
     /// Сколько подряд провалов LK переживает трек до состояния Dead.
-    #[serde(default = "default_max_lost_samples")]
     pub max_lost_samples: u32,
     /// Коридор глубин по оси камеры 0, мм. 0 в обоих полях — выключено.
-    #[serde(default)]
     pub depth_min_mm: f64,
-    #[serde(default)]
     pub depth_max_mm: f64,
     pub lk_window: usize,
     pub lk_max_iterations: usize,
@@ -212,14 +193,13 @@ impl Default for ReconstructionParams {
     fn default() -> Self {
         Self {
             frame_step: 5,
-            pair_search_frames: default_pair_search_frames(),
-            max_pair_skew_ms: default_max_pair_skew_ms(),
+            sampling: SamplingParams::default(),
             epipolar_threshold_px: 15.0,
-            seed_band_px: default_seed_band_px(),
-            seed_ratio: default_seed_ratio(),
-            anchor_fb_threshold_px: default_anchor_fb_threshold_px(),
-            anchor_lk_error_max: default_anchor_lk_error_max(),
-            max_lost_samples: default_max_lost_samples(),
+            seed_band_px: 3.0,
+            seed_ratio: 0.5625,
+            anchor_fb_threshold_px: 1.0,
+            anchor_lk_error_max: 30.0,
+            max_lost_samples: 10,
             depth_min_mm: 0.0,
             depth_max_mm: 0.0,
             lk_window: 13,
@@ -278,11 +258,11 @@ impl ReconstructionConfig {
             return Err("max_lost_samples должен быть больше нуля".to_owned());
         }
 
-        if !(self.params.pair_search_frames > 0.0) || !self.params.pair_search_frames.is_finite() {
+        if !(self.params.sampling.pair_search_frames > 0.0) || !self.params.sampling.pair_search_frames.is_finite() {
             return Err("pair_search_frames должен быть положительным числом".to_owned());
         }
 
-        if !(self.params.max_pair_skew_ms > 0.0) || !self.params.max_pair_skew_ms.is_finite() {
+        if !(self.params.sampling.max_pair_skew_ms > 0.0) || !self.params.sampling.max_pair_skew_ms.is_finite() {
             return Err("max_pair_skew_ms должен быть положительным числом".to_owned());
         }
 

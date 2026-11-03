@@ -261,8 +261,8 @@ pub fn run_calibration(
         &fps_per_camera,
         &total_frames,
         config.cameras.iter().map(|c| c.start_time_in_seconds),
-        config.pair_search_frames,
-        config.max_pair_skew_ms,
+        config.sampling.pair_search_frames,
+        config.sampling.max_pair_skew_ms,
     )?;
 
     // Ось времени — фактические кадры опорной камеры: цель по построению
@@ -419,8 +419,8 @@ pub fn run_reconstruction(
         &fps_per_camera,
         &total_frames,
         config.cameras.iter().map(|c| c.start_time_in_seconds),
-        config.params.pair_search_frames,
-        config.params.max_pair_skew_ms,
+        config.params.sampling.pair_search_frames,
+        config.params.sampling.max_pair_skew_ms,
     )?;
     let reference = plan.reference;
     let offset_ref = plan.offsets_micros[reference];

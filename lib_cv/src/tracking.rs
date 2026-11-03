@@ -157,13 +157,17 @@ pub fn track_from_anchor(
             optical_flow_lk::DEFAULT_MIN_EIGEN_THRESHOLD,
         );
         let forward_pos: Vec<(f32, f32)> = forward.iter().map(|r| r.pos).collect();
-        // Обратный проход инициализируется НУЛЁМ, а не позицией якоря: иначе
-        // он стартует ровно с искомого ответа и fb вырождается в ноль.
+        // Обратный проход сеется позицией якоря — так же, как в самом крейте
+        // (`calc_optical_flow_fb`) и как OPTFLOW_USE_INITIAL_FLOW в OpenCV.
+        // Нулевая инициализация требует, чтобы LK сам прошёл всё смещение
+        // обратно, а радиус захвата ограничен окном × 2^(уровни-1): при шаге
+        // 167 мс это ~24 px против 25 px смещения, и честная проверка убивала
+        // почти все треки. Проверка сильна не этим, а независимым гейтом.
         let backward = calc_optical_flow_ex(
             &current_pyramids[cam],
             &anchor_pyramids[cam],
             &forward_pos,
-            None,
+            Some(&anchor_f32),
             window,
             iterations,
             optical_flow_lk::DEFAULT_MIN_EIGEN_THRESHOLD,
