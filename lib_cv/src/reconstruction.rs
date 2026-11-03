@@ -819,17 +819,6 @@ impl DepthCheck {
     }
 }
 
-/// Глубина одиночной пары — обёртка над `DepthCheck` для тестов и разовых вызовов.
-fn pair_depth_mm(
-    p0: &Point2<f64>,
-    p1: &Point2<f64>,
-    export: &RigExtrinsicsExport,
-    i0: usize,
-    i1: usize,
-) -> Option<f64> {
-    DepthCheck::new(export, i0, i1)?.depth(p0, p1)
-}
-
 pub fn match_with_epipolar_constraint(
     images: &[image::DynamicImage],
     export: &RigExtrinsicsExport,
@@ -1026,15 +1015,16 @@ per_feature_residuals: {{}}
         let export = synthetic_export(0.5);
         let p0 = pixel(0.0, 0.0, 2.0);
         let p1 = pixel(-0.5, 0.0, 2.0);
-        let depth = pair_depth_mm(&p0, &p1, &export, 0, 1).expect("глубина");
+        let check = DepthCheck::new(&export, 0, 1).expect("коридор");
+        let depth = check.depth(&p0, &p1).expect("глубина");
         assert!((depth - 2.0).abs() < 1e-6, "глубина {depth}");
 
         // Тот же пиксель в обеих камерах — лучи параллельны, глубины нет.
-        assert!(pair_depth_mm(&p0, &p0, &export, 0, 1).is_none());
+        assert!(check.depth(&p0, &p0).is_none());
 
         // Сдвиг вдоль эпиполярной линии меняет глубину, а не оставляет её.
         let shifted = pixel(-0.7, 0.0, 2.0);
-        let depth_shifted = pair_depth_mm(&p0, &shifted, &export, 0, 1).expect("глубина");
+        let depth_shifted = check.depth(&p0, &shifted).expect("глубина");
         assert!((depth_shifted - 2.0).abs() > 0.1, "глубина {depth_shifted}");
     }
 

@@ -350,6 +350,7 @@ impl VideoPlayer {
             }
         }
 
+        let mut reached_end = false;
         while above.is_none() {
             match self.decode_next_frame()? {
                 Some((frame, Some(pts))) => {
@@ -365,7 +366,10 @@ impl VideoPlayer {
                     self.set_current(image, None);
                     return Ok(Advance::Frame { pts_micros: None });
                 }
-                None => break,
+                None => {
+                    reached_end = true;
+                    break;
+                }
             }
         }
 
@@ -389,7 +393,10 @@ impl VideoPlayer {
             }
             match frame {
                 Some(f) => (pb, f),
-                // Текущий кадр уже стоит на месте: картинку не трогаем.
+                // Текущий кадр уже стоит на месте: картинку не трогаем. Но если
+                // декодер исчерпан, это значит «дальше кадров нет», а не
+                // «кадр найден»: иначе конец потока терялся бы совсем.
+                None if reached_end => return Ok(Advance::EndOfStream),
                 None => return Ok(self.classify(pb, target_micros, tolerance_micros)),
             }
         };

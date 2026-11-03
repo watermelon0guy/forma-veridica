@@ -72,6 +72,14 @@ impl CalibrationConfig {
             return Err("frame_step должен быть больше нуля".to_owned());
         }
 
+        if !(self.pair_search_frames > 0.0) || !self.pair_search_frames.is_finite() {
+            return Err("pair_search_frames должен быть положительным числом".to_owned());
+        }
+
+        if !(self.max_pair_skew_ms > 0.0) || !self.max_pair_skew_ms.is_finite() {
+            return Err("max_pair_skew_ms должен быть положительным числом".to_owned());
+        }
+
         if self.dataset.min_corners_per_view < 4 {
             return Err("min_corners_per_view должен быть не меньше 4".to_owned());
         }

@@ -54,11 +54,11 @@ impl SamplePlan {
         if frame_interval <= 0 {
             return Err("Некорректная частота кадров".into());
         }
-        if !(pair_search_frames > 0.0) {
-            return Err("pair_search_frames должен быть больше нуля".into());
+        if !(pair_search_frames > 0.0) || !pair_search_frames.is_finite() {
+            return Err("pair_search_frames должен быть положительным числом".into());
         }
-        if !(max_pair_skew_ms > 0.0) {
-            return Err("max_pair_skew_ms должен быть больше нуля".into());
+        if !(max_pair_skew_ms > 0.0) || !max_pair_skew_ms.is_finite() {
+            return Err("max_pair_skew_ms должен быть положительным числом".into());
         }
         // Опорная — камера с наименьшим числом кадров: её кадры задают ось.
         let reference = total_frames
@@ -201,6 +201,10 @@ pub fn run_calibration(
     config: &CalibrationConfig,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<RigExtrinsicsExport, String> {
+    // GUI зовёт раннер напрямую, минуя load_yaml, поэтому проверяем здесь же.
+    config
+        .validate()
+        .map_err(|e| format!("Некорректный конфиг калибровки: {e}"))?;
     if config.cameras.is_empty() {
         return Err("В конфиге калибровки нет ни одной камеры".into());
     }
@@ -351,6 +355,11 @@ pub fn run_reconstruction(
     calibration_data: &RigExtrinsicsExport,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), String> {
+    // GUI зовёт раннер напрямую, минуя load_yaml: без этого NaN в пороге
+    // молча выключил бы эпиполярный гейт.
+    config
+        .validate()
+        .map_err(|e| format!("Некорректный конфиг реконструкции: {e}"))?;
     if calibration_data.cameras.len() != config.cameras.len() {
         return Err("Кол-во камер не совпадает в данных о калибровке и в настройках реконструкции, так быть не должно...".into());
     }
@@ -416,8 +425,15 @@ pub fn run_reconstruction(
     info!("Опорная камера для оси времени: {reference}");
 
     // --- Первый кадр ---
+    let mut skews: Vec<i64> = Vec::new();
     let first_frames = match next_sample(&mut players, &plan)? {
-        SampleOutcome::Sample { images, .. } => images,
+        SampleOutcome::Sample {
+            images,
+            skew_micros,
+        } => {
+            skews.push(skew_micros);
+            images
+        }
         SampleOutcome::Gap { reason } => return Err(format!("Кадр 0 недоступен: {reason}")),
         SampleOutcome::EndOfStream => return Err("Клип пуст: кадра 0 нет".into()),
     };
@@ -522,7 +538,6 @@ pub fn run_reconstruction(
     let mut frame_idx: usize = 1;
     let mut empty_frames: usize = 0;
     let mut skipped_gap: usize = 0;
-    let mut skews: Vec<i64> = Vec::new();
 
     loop {
         let (curr_frames, skew_micros) = match next_sample(&mut players, &plan)? {
@@ -760,24 +775,43 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_positive_search_and_skew() {
-        assert!(SamplePlan::new(1, &[30.0], &[10], [0.0], 0.0, 25.0).is_err());
-        assert!(SamplePlan::new(1, &[30.0], &[10], [0.0], 1.5, 0.0).is_err());
+    fn rejects_bad_search_and_skew() {
+        for pair_search in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                SamplePlan::new(1, &[30.0], &[10], [0.0], pair_search, 25.0).is_err(),
+                "pair_search_frames = {pair_search} должен отвергаться"
+            );
+        }
+        for max_skew in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                SamplePlan::new(1, &[30.0], &[10], [0.0], 1.5, max_skew).is_err(),
+                "max_pair_skew_ms = {max_skew} должен отвергаться"
+            );
+        }
     }
 
     #[test]
     fn pair_target_applies_camera_offsets() {
+        // При равном числе кадров `min_by_key` отдаёт первый минимум — камера 0.
         let plan = SamplePlan::new(1, &[30.0, 30.0], &[1000, 1000], [0.0667, 0.0333], 1.5, 25.0)
             .expect("план");
-        // Опорная — камера 1 (при равных total_frames выигрывает меньший индекс,
-        // но здесь меньше кадров ни у кого, поэтому опорной остаётся 0).
+        assert_eq!(plan.reference, 0);
         let t_ref = 1_000_000;
+        // Для опорной камеры цель — она сама.
         assert_eq!(pair_target(&plan, 0, t_ref), t_ref);
-        // Для второй камеры тот же момент содержимого сдвинут на разницу офсетов.
-        assert_eq!(
-            pair_target(&plan, 1, t_ref),
-            1_000_000 - 66_700 + 33_300
-        );
+        // Для второй — тот же момент содержимого в её шкале PTS.
+        assert_eq!(pair_target(&plan, 1, t_ref), 1_000_000 - 66_700 + 33_300);
+    }
+
+    #[test]
+    fn pair_target_follows_the_reference_camera() {
+        // Опорной становится камера с меньшим числом кадров, даже если она вторая.
+        let plan = SamplePlan::new(1, &[30.0, 60.0], &[1000, 500], [0.1, 0.25], 1.5, 25.0)
+            .expect("план");
+        assert_eq!(plan.reference, 1);
+        let t_ref = 2_000_000;
+        assert_eq!(pair_target(&plan, 1, t_ref), t_ref);
+        assert_eq!(pair_target(&plan, 0, t_ref), 100_000 + (t_ref - 250_000));
     }
 
     #[test]
