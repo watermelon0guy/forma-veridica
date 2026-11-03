@@ -581,11 +581,18 @@ pub fn run_reconstruction(
         let curr_gray: Vec<image::GrayImage> = curr_frames.iter().map(|f| f.to_luma8()).collect();
         let curr_pyramids = build_pyramids(&curr_gray, config.params.lk_pyramid_levels);
 
+        // Мёртвые треки не участвуют: их LK — чистая трата времени.
+        let active: Vec<usize> = tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.state.is_dead())
+            .map(|(i, _)| i)
+            .collect();
         let anchor_points: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-            .map(|cam| tracks.iter().map(|t| t.anchor[cam]).collect())
+            .map(|cam| active.iter().map(|&i| tracks[i].anchor[cam]).collect())
             .collect();
         let predicted: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-            .map(|cam| tracks.iter().map(|t| t.predicted[cam]).collect())
+            .map(|cam| active.iter().map(|&i| tracks[i].predicted[cam]).collect())
             .collect();
 
         let outcomes = track_from_anchor(
@@ -596,9 +603,12 @@ pub fn run_reconstruction(
             config.params.lk_window,
             config.params.lk_max_iterations,
             config.params.anchor_fb_threshold_px,
+            config.params.anchor_lk_error_max,
         );
 
-        for (track, outcome) in tracks.iter_mut().zip(outcomes.iter()) {
+        for (k, &i) in active.iter().enumerate() {
+            let outcome = &outcomes[k];
+            let track = &mut tracks[i];
             if outcome.ok {
                 track.accept(outcome.pos, outcome.fb_px, outcome.error);
             } else {
@@ -636,6 +646,15 @@ pub fn run_reconstruction(
         let filtered_points = apply_mask(&raw_ok[0], &binary_mask);
         add_color_to_point_cloud(&mut cloud, &filtered_points, &curr_frames[0]);
         filter_point_cloud_by_confidence(&mut cloud, config.params.min_confidence);
+        // Коридор глубин держим и на кадрах > 0: эпиполярный гейт ловит только
+        // поперечное отклонение, уехавшая вдоль линии точка проходит его молча.
+        if config.params.depth_min_mm > 0.0 || config.params.depth_max_mm > 0.0 {
+            let (lo, hi) = (config.params.depth_min_mm, config.params.depth_max_mm);
+            cloud.points.retain(|p| {
+                let z = p.p.z;
+                (lo <= 0.0 || z >= lo) && (hi <= 0.0 || z <= hi)
+            });
+        }
 
         save_point_cloud(
             &cloud,

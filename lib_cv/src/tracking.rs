@@ -61,6 +61,11 @@ impl Track {
 
     /// Принять измерение на текущем кадре.
     pub fn accept(&mut self, pos: [Point2<f64>; 2], fb_px: [f32; 2], lk_error: [f32; 2]) {
+        // Мёртвый трек не воскресает: идентичность точки не должна
+        // переиспользоваться после того, как она потеряна.
+        if self.state.is_dead() {
+            return;
+        }
         self.current = pos;
         self.predicted = pos;
         self.fb_px = fb_px;
@@ -70,13 +75,16 @@ impl Track {
 
     /// Отметить провал: `Lost(n)`, после `max_lost` подряд — `Dead`.
     pub fn reject(&mut self, max_lost: u32) {
-        self.state = match self.state {
-            TrackState::Live => TrackState::Lost(1),
-            TrackState::Lost(n) if n + 1 >= max_lost => TrackState::Dead,
-            TrackState::Lost(n) => TrackState::Lost(n + 1),
-            TrackState::Dead => TrackState::Dead,
+        let failures = match self.state {
+            TrackState::Live => 1,
+            TrackState::Lost(n) => n + 1,
+            TrackState::Dead => return,
         };
-        // Предсказание остаётся последним успешным: LK стартует от него.
+        self.state = if failures >= max_lost.max(1) {
+            TrackState::Dead
+        } else {
+            TrackState::Lost(failures)
+        };
     }
 }
 
@@ -112,6 +120,7 @@ pub fn track_from_anchor(
     window: usize,
     iterations: usize,
     fb_threshold_px: f32,
+    max_lk_error: f32,
 ) -> Vec<TrackOutcome> {
     let num_cameras = anchor_pyramids.len().min(current_pyramids.len());
     let count = anchor_points.first().map(|p| p.len()).unwrap_or(0);
@@ -148,11 +157,13 @@ pub fn track_from_anchor(
             optical_flow_lk::DEFAULT_MIN_EIGEN_THRESHOLD,
         );
         let forward_pos: Vec<(f32, f32)> = forward.iter().map(|r| r.pos).collect();
+        // Обратный проход инициализируется НУЛЁМ, а не позицией якоря: иначе
+        // он стартует ровно с искомого ответа и fb вырождается в ноль.
         let backward = calc_optical_flow_ex(
             &current_pyramids[cam],
             &anchor_pyramids[cam],
             &forward_pos,
-            Some(&anchor_f32),
+            None,
             window,
             iterations,
             optical_flow_lk::DEFAULT_MIN_EIGEN_THRESHOLD,
@@ -167,9 +178,13 @@ pub fn track_from_anchor(
             outcome.pos[cam] = Point2::new(f.pos.0 as f64, f.pos.1 as f64);
             outcome.fb_px[cam] = fb;
             outcome.error[cam] = f.error;
+            // Остаток LK — единственный признак, который реагирует на поворот
+            // текстуры; fb при этом остаётся маленьким.
+            let error_ok = max_lk_error <= 0.0 || f.error <= max_lk_error;
             let ok = f.status == TrackStatus::Tracked
                 && b.status == TrackStatus::Tracked
-                && fb <= fb_threshold_px;
+                && fb <= fb_threshold_px
+                && error_ok;
             if !ok {
                 per_camera_ok[i] = false;
             }

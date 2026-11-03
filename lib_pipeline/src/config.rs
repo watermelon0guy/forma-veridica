@@ -28,6 +28,10 @@ fn default_max_lost_samples() -> u32 {
     10
 }
 
+fn default_anchor_lk_error_max() -> f32 {
+    30.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalibrationConfig {
     pub cameras: Vec<CameraConfig>,
@@ -187,6 +191,9 @@ pub struct ReconstructionParams {
     /// Порог прямой-обратной проверки LK, px.
     #[serde(default = "default_anchor_fb_threshold_px")]
     pub anchor_fb_threshold_px: f32,
+    /// Порог среднего фотометрического остатка LK; 0 — выключено.
+    #[serde(default = "default_anchor_lk_error_max")]
+    pub anchor_lk_error_max: f32,
     /// Сколько подряд провалов LK переживает трек до состояния Dead.
     #[serde(default = "default_max_lost_samples")]
     pub max_lost_samples: u32,
@@ -211,6 +218,7 @@ impl Default for ReconstructionParams {
             seed_band_px: default_seed_band_px(),
             seed_ratio: default_seed_ratio(),
             anchor_fb_threshold_px: default_anchor_fb_threshold_px(),
+            anchor_lk_error_max: default_anchor_lk_error_max(),
             max_lost_samples: default_max_lost_samples(),
             depth_min_mm: 0.0,
             depth_max_mm: 0.0,
@@ -249,6 +257,25 @@ impl ReconstructionConfig {
         // NaN прошёл бы сравнение `d >= NaN == false` и молча выключил гейт.
         if !(self.params.seed_band_px > 0.0) || !self.params.seed_band_px.is_finite() {
             return Err("seed_band_px должен быть положительным числом".to_owned());
+        }
+        // Полнота обхода сетки гарантирована при полосе уже половины ячейки;
+        // шире — часть точек В ПОЛОСЕ молча теряется.
+        if self.params.seed_band_px >= 7.0 {
+            return Err("seed_band_px должен быть меньше 7 px (ячейка сетки 8 px)".to_owned());
+        }
+        if !(self.params.seed_ratio > 0.0)
+            || !(self.params.seed_ratio < 1.0)
+            || !self.params.seed_ratio.is_finite()
+        {
+            return Err("seed_ratio должен быть в интервале (0, 1)".to_owned());
+        }
+        if !(self.params.anchor_fb_threshold_px > 0.0)
+            || !self.params.anchor_fb_threshold_px.is_finite()
+        {
+            return Err("anchor_fb_threshold_px должен быть положительным числом".to_owned());
+        }
+        if self.params.max_lost_samples == 0 {
+            return Err("max_lost_samples должен быть больше нуля".to_owned());
         }
 
         if !(self.params.pair_search_frames > 0.0) || !self.params.pair_search_frames.is_finite() {

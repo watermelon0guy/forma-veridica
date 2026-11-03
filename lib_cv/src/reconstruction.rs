@@ -936,10 +936,14 @@ pub fn match_with_epipolar_constraint(
         let mut marks = vec![0u32; undistorted_kps[0].len()];
         let mut generation = 0u32;
         let mut cam_matches: Vec<FeatureMatch> = Vec::new();
-        let mut killed_band = 0usize;
-        let mut killed_depth = 0usize;
-        let mut killed_ratio = 0usize;
-        let mut empty = 0usize;
+        // Кандидаты (единицы — пары точка×кандидат).
+        let mut cand_band = 0usize;
+        let mut cand_depth = 0usize;
+        // Запросы (единицы — точки камеры 1).
+        let mut q_only_single = 0usize;
+        let mut q_empty = 0usize;
+        let mut q_ratio = 0usize;
+        let mut q_truncated = 0usize;
 
         for (cam_idx, desc) in cam_descriptors.iter().enumerate() {
             generation += 1;
@@ -948,7 +952,7 @@ pub fn match_with_epipolar_constraint(
             let l = f.transpose() * nalgebra::Vector3::new(p1.x, p1.y, 1.0);
             let norm = (l[0] * l[0] + l[1] * l[1]).sqrt();
             if norm < 1e-12 {
-                empty += 1;
+                q_empty += 1;
                 continue;
             }
             let dir = nalgebra::Vector2::new(-l[1] / norm, l[0] / norm);
@@ -961,28 +965,26 @@ pub fn match_with_epipolar_constraint(
             );
             let Some((mut s_lo, mut s_hi)) = segment_through_rect(&anchor, &dir, width, height)
             else {
-                empty += 1;
+                q_empty += 1;
                 continue;
             };
             // Коридор глубин урезает линию до участка, где вообще может быть объект.
+            // Если задана только одна граница, отрезок не урезаем: сама граница
+            // проверяется по каждому кандидату ниже.
             if options.depth_enabled() {
                 if let Some(check) = &depth_check {
-                    match check.depth_endpoints(&p1, options.depth_min_mm, options.depth_max_mm) {
-                        Some((a, b)) => {
-                            let sa = (a - anchor).dot(&dir);
-                            let sb = (b - anchor).dot(&dir);
-                            s_lo = s_lo.max(sa.min(sb));
-                            s_hi = s_hi.min(sa.max(sb));
-                        }
-                        None => {
-                            killed_depth += 1;
-                            continue;
-                        }
+                    if let Some((a, b)) =
+                        check.depth_endpoints(&p1, options.depth_min_mm, options.depth_max_mm)
+                    {
+                        let sa = (a - anchor).dot(&dir);
+                        let sb = (b - anchor).dot(&dir);
+                        s_lo = s_lo.max(sa.min(sb));
+                        s_hi = s_hi.min(sa.max(sb));
                     }
                 }
             }
             if s_lo > s_hi {
-                empty += 1;
+                q_empty += 1;
                 continue;
             }
 
@@ -1007,7 +1009,7 @@ pub fn match_with_epipolar_constraint(
                     let distance_to_line =
                         ((l[0] * q.x + l[1] * q.y + l[2]) / norm).abs();
                     if distance_to_line > wide_band {
-                        killed_band += 1;
+                        cand_band += 1;
                         return;
                     }
                     if let Some(check) = &depth_check {
@@ -1017,12 +1019,12 @@ pub fn match_with_epipolar_constraint(
                                 let too_far =
                                     options.depth_max_mm > 0.0 && depth > options.depth_max_mm;
                                 if too_near || too_far {
-                                    killed_depth += 1;
+                                    cand_depth += 1;
                                     return;
                                 }
                             }
                             None => {
-                                killed_depth += 1;
+                                cand_depth += 1;
                                 return;
                             }
                         }
@@ -1048,13 +1050,17 @@ pub fn match_with_epipolar_constraint(
                 s += GRID_STEP;
             }
 
+            if steps >= MAX_STEPS_PER_QUERY {
+                q_truncated += 1;
+            }
             match best {
-                None => empty += 1,
+                None => q_empty += 1,
                 // Лучший кандидат вне полосы — это заведомо не та точка.
-                Some((_, _, false)) => {
-                    killed_band += 1;
-                }
+                Some((_, _, false)) => q_empty += 1,
                 Some((ref_idx, distance, true)) => {
+                    if second.is_infinite() {
+                        q_only_single += 1;
+                    }
                     if distance < ratio_threshold * second {
                         cam_matches.push(FeatureMatch {
                             ref_idx,
@@ -1062,14 +1068,25 @@ pub fn match_with_epipolar_constraint(
                             distance,
                         });
                     } else {
-                        killed_ratio += 1;
+                        q_ratio += 1;
                     }
                 }
             }
         }
 
+        // Один-к-одному: на точку камеры 0 могло претендовать несколько
+        // запросов РАЗНЫХ камер; оставляем лучшую по дескриптору.
+        cam_matches.sort_by(|a, b| {
+            a.ref_idx.cmp(&b.ref_idx).then(
+                a.distance
+                    .partial_cmp(&b.distance)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+        });
+        cam_matches.dedup_by(|later, earlier| later.ref_idx == earlier.ref_idx);
+
         debug!(
-            "Камера 0 → {cam_i}: {} пар из {} запросов (пусто {empty}, отсечено ratio {killed_ratio}; кандидатов срезано полосой {killed_band}, коридором {killed_depth})",
+            "Камера 0 → {cam_i}: {} пар из {} запросов; запросы: пусто {q_empty}, ratio {q_ratio}, без второго кандидата (singleton) {q_only_single}, обрезано лимитом {q_truncated}; кандидаты: вне широкой полосы {cand_band}, вне коридора {cand_depth}",
             cam_matches.len(),
             cam_descriptors.len()
         );
