@@ -62,14 +62,12 @@ impl SamplePlan {
         if !(max_pair_skew_ms > 0.0) || !max_pair_skew_ms.is_finite() {
             return Err("max_pair_skew_ms должен быть положительным числом".into());
         }
-        // Опорная — камера с наименьшим числом кадров: её кадры задают ось.
-        let reference = total_frames
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| **n > 0)
-            .min_by_key(|(_, n)| **n)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        // Опорная — ВСЕГДА камера 0: она главная, и все метки времени в
+        // артефактах (tracks.csv) должны быть в её шкале. Выбор «камеры с
+        // меньшим числом кадров» приводил к тому, что таблица писалась в шкале
+        // второй камеры, и видео основной камеры искалось не на том времени.
+        let _ = total_frames;
+        let reference = 0usize;
         let max_skew_micros = (max_pair_skew_ms * 1000.0).round() as i64;
         // Окно поиска не может быть уже порога приёмки: иначе кадр со скосом
         // в пределах max_pair_skew возвращался бы как Gap и порог не работал.
@@ -836,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn reference_camera_has_fewest_frames() {
+    fn reference_camera_is_always_the_first() {
         let plan = SamplePlan::new(
             5,
             &[30.0, 30.0],
@@ -846,7 +844,8 @@ mod tests {
             25.0,
         )
         .expect("план");
-        assert_eq!(plan.reference, 1);
+        // Ось времени всегда по камере 0, даже если у второй кадров меньше.
+        assert_eq!(plan.reference, 0);
         assert_eq!(plan.step_frames, 5);
         // 1.5 кадра при 30 fps — это 50 мс.
         assert_eq!(plan.search_window_micros, 50_000);
@@ -892,14 +891,15 @@ mod tests {
     }
 
     #[test]
-    fn pair_target_follows_the_reference_camera() {
-        // Опорной становится камера с меньшим числом кадров, даже если она вторая.
+    fn pair_target_shifts_by_camera_offsets() {
         let plan = SamplePlan::new(1, &[30.0, 60.0], &[1000, 500], [0.1, 0.25], 1.5, 25.0)
             .expect("план");
-        assert_eq!(plan.reference, 1);
+        assert_eq!(plan.reference, 0);
         let t_ref = 2_000_000;
-        assert_eq!(pair_target(&plan, 1, t_ref), t_ref);
-        assert_eq!(pair_target(&plan, 0, t_ref), 100_000 + (t_ref - 250_000));
+        // Для опорной камеры цель — она сама, для второй — та же минута
+        // содержимого в её шкале PTS.
+        assert_eq!(pair_target(&plan, 0, t_ref), t_ref);
+        assert_eq!(pair_target(&plan, 1, t_ref), 250_000 + (t_ref - 100_000));
     }
 
     #[test]
