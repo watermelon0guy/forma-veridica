@@ -531,7 +531,11 @@ pub fn run_reconstruction(
     // Трекинг идёт от якоря с предсказанием, а не цепочкой «кадр→кадр»:
     // ошибка не копится, а идентичность точки сохраняется.
     let anchor_gray: Vec<image::GrayImage> = first_frames.iter().map(|f| f.to_luma8()).collect();
-    let anchor_pyramids = build_pyramids(&anchor_gray, config.params.lk_pyramid_levels);
+    // Шаблон трекинга — ПРЕДЫДУЩИЙ сэмпл, а не кадр 0: между соседними сэмплами
+    // изменение мало, и LK его переживает. Якорь на кадре 0 требовал бы
+    // сравнения с шаблоном пятисекундной давности, а поворот диска меняет
+    // внешний вид патчей — точки гибли не от смещения, а от смены текстуры.
+    let mut anchor_pyramids = build_pyramids(&anchor_gray, config.params.lk_pyramid_levels);
     let mut tracks: Vec<Track> = points_2d_raw[0]
         .iter()
         .zip(points_2d_raw[1].iter())
@@ -589,7 +593,7 @@ pub fn run_reconstruction(
             .map(|(i, _)| i)
             .collect();
         let anchor_points: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-            .map(|cam| active.iter().map(|&i| tracks[i].anchor[cam]).collect())
+            .map(|cam| active.iter().map(|&i| tracks[i].current[cam]).collect())
             .collect();
         let predicted: Vec<Vec<Point2<f64>>> = (0..num_cameras)
             .map(|cam| active.iter().map(|&i| tracks[i].predicted[cam]).collect())
@@ -615,6 +619,9 @@ pub fn run_reconstruction(
                 track.reject(config.params.max_lost_samples);
             }
         }
+
+        // Следующий шаг идёт уже от этого кадра.
+        anchor_pyramids = curr_pyramids;
 
         // Облако строится из живых треков: тождество точки важнее их числа.
         let live: Vec<&Track> = tracks.iter().filter(|t| t.state.is_live()).collect();
