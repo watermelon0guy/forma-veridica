@@ -756,41 +756,78 @@ impl MatchOptions {
     }
 }
 
-/// Глубина точки по паре соответствий: пересечение двух лучей, Z в системе
-/// камеры 0 (мм — в тех же единицах, что и трансляция рига).
+/// Подготовленные данные коридора глубин для пары камер.
 ///
-/// Эпиполярная полоса ортогональна ошибке вдоль линии, поэтому коридор глубин
-/// ловит именно то, что она пропускает.
-fn pair_depth_mm(p0: &Point2<f64>, p1: &Point2<f64>, export: &RigExtrinsicsExport) -> Option<f64> {
-    let k0 = export.cameras[0].k.k_matrix();
-    let k1 = export.cameras[1].k.k_matrix();
-    let x0 = k0.try_inverse()? * nalgebra::Vector3::new(p0.x, p0.y, 1.0);
-    let x1 = k1.try_inverse()? * nalgebra::Vector3::new(p1.x, p1.y, 1.0);
-    // T_C1_C0: x_cam1 = R · x_cam0 + t
-    let t_c1_c0 = &export.cam_se3_rig[1] * export.cam_se3_rig[0].inverse();
-    let r = t_c1_c0.rotation.to_rotation_matrix().into_inner();
-    let t = t_c1_c0.translation.vector;
+/// Инверсии K и позы рига считаются ОДИН раз, а не на каждого кандидата:
+/// в цикле матчинга это миллионы лишних обращений.
+struct DepthCheck {
+    k0_inv: nalgebra::Matrix3<f64>,
+    k1_inv: nalgebra::Matrix3<f64>,
+    r: nalgebra::Matrix3<f64>,
+    /// Центр второй камеры в системе первой.
+    o1: nalgebra::Vector3<f64>,
+}
 
-    let d0 = x0.normalize();
-    let d1 = (r.transpose() * x1).normalize();
-    // Центр камеры 1 в системе камеры 0.
-    let o1 = -(r.transpose() * t);
-    let w0 = -o1;
+impl DepthCheck {
+    fn new(export: &RigExtrinsicsExport, i0: usize, i1: usize) -> Option<Self> {
+        if i0 >= export.cameras.len() || i1 >= export.cameras.len() {
+            return None;
+        }
+        let k0_inv = export.cameras[i0].k.k_matrix().try_inverse()?;
+        let k1_inv = export.cameras[i1].k.k_matrix().try_inverse()?;
+        // T_C1_C0: x_cam1 = R · x_cam0 + t
+        let t_c1_c0 = &export.cam_se3_rig[i1] * export.cam_se3_rig[i0].inverse();
+        let r = t_c1_c0.rotation.to_rotation_matrix().into_inner();
+        let t = t_c1_c0.translation.vector;
+        let o1 = -(r.transpose() * t);
+        Some(Self {
+            k0_inv,
+            k1_inv,
+            r,
+            o1,
+        })
+    }
 
-    let b = d0.dot(&d1);
-    let d = d0.dot(&w0);
-    let e = d1.dot(&w0);
-    let denom = 1.0 - b * b;
-    if denom.abs() < 1e-9 {
-        return None;
+    /// Глубина по паре соответствий: середина общего перпендикуляра двух лучей,
+    /// Z в системе первой камеры (в тех же единицах, что и трансляция рига).
+    fn depth(&self, p0: &Point2<f64>, p1: &Point2<f64>) -> Option<f64> {
+        let x0 = self.k0_inv * nalgebra::Vector3::new(p0.x, p0.y, 1.0);
+        let x1 = self.k1_inv * nalgebra::Vector3::new(p1.x, p1.y, 1.0);
+        let d0 = x0.normalize();
+        let d1 = (self.r.transpose() * x1).normalize();
+        let w0 = -self.o1;
+
+        let b = d0.dot(&d1);
+        let d = d0.dot(&w0);
+        let e = d1.dot(&w0);
+        let denom = 1.0 - b * b;
+        // Почти параллельные лучи дают взрывное s, которое прошло бы как
+        // «большая глубина» — такие пары отбрасываем, а не пропускаем.
+        if denom.abs() < 1e-6 {
+            return None;
+        }
+        let s = (b * e - d) / denom;
+        let u = (e - b * d) / denom;
+        if !(s > 0.0) || !(u > 0.0) || !s.is_finite() {
+            return None;
+        }
+        let point = d0 * s;
+        if !point.z.is_finite() {
+            return None;
+        }
+        Some(point.z)
     }
-    let s = (b * e - d) / denom;
-    let u = (e - b * d) / denom;
-    if !(s > 0.0) || !(u > 0.0) {
-        return None;
-    }
-    let point = d0 * s;
-    Some(point.z.abs())
+}
+
+/// Глубина одиночной пары — обёртка над `DepthCheck` для тестов и разовых вызовов.
+fn pair_depth_mm(
+    p0: &Point2<f64>,
+    p1: &Point2<f64>,
+    export: &RigExtrinsicsExport,
+    i0: usize,
+    i1: usize,
+) -> Option<f64> {
+    DepthCheck::new(export, i0, i1)?.depth(p0, p1)
 }
 
 pub fn match_with_epipolar_constraint(
@@ -850,7 +887,15 @@ pub fn match_with_epipolar_constraint(
 
     for cam_i in 1..num_cameras {
         let cam_descriptors = &all_descriptors[cam_i];
+        let depth_check = if options.depth_enabled() {
+            DepthCheck::new(export, 0, cam_i)
+        } else {
+            None
+        };
         let mut cam_matches: Vec<FeatureMatch> = Vec::new();
+        let mut killed_band = 0usize;
+        let mut killed_depth = 0usize;
+        let mut killed_ratio = 0usize;
 
         for (cam_idx, desc) in cam_descriptors.iter().enumerate() {
             let neighbors = ref_tree
@@ -859,20 +904,26 @@ pub fn match_with_epipolar_constraint(
             // Filter by epipolar distance
             let p1 = undistorted_kps[cam_i][cam_idx];
             let mut candidates: Vec<(usize, f32)> = Vec::new();
+            // Глобальный второй сосед: Lowe-тест должен сравнивать с ним, а не
+            // со вторым выжившим в полосе — иначе тест мягче задуманного.
+            let global_second = neighbors.get(1).map(|n| n.distance);
             for n in &neighbors {
                 let ref_idx = n.item as usize;
                 let p0 = undistorted_kps[0][ref_idx];
                 let d = epipolar_distance(&f, &p0, &p1);
                 if d >= epipolar_threshold_px {
+                    killed_band += 1;
                     continue;
                 }
-                if options.depth_enabled() {
-                    let Some(depth) = pair_depth_mm(&p0, &p1, export) else {
+                if let Some(check) = &depth_check {
+                    let Some(depth) = check.depth(&p0, &p1) else {
+                        killed_depth += 1;
                         continue;
                     };
-                    if depth < options.depth_min_mm
+                    if (options.depth_min_mm > 0.0 && depth < options.depth_min_mm)
                         || (options.depth_max_mm > 0.0 && depth > options.depth_max_mm)
                     {
+                        killed_depth += 1;
                         continue;
                     }
                 }
@@ -882,14 +933,19 @@ pub fn match_with_epipolar_constraint(
             candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
             if candidates.len() >= 2 {
-                if candidates[0].1 < ratio_threshold * candidates[1].1 {
+                let second = global_second.unwrap_or(candidates[1].1);
+                if candidates[0].1 < ratio_threshold * second {
                     cam_matches.push(FeatureMatch {
                         ref_idx: candidates[0].0,
                         cam_idx,
                         distance: candidates[0].1,
                     });
+                } else {
+                    killed_ratio += 1;
                 }
             } else if candidates.len() == 1 {
+                // Singleton принимается без проверки дескриптора (11.2) —
+                // при узкой полосе это магистраль, а не край.
                 cam_matches.push(FeatureMatch {
                     ref_idx: candidates[0].0,
                     cam_idx,
@@ -908,7 +964,7 @@ pub fn match_with_epipolar_constraint(
         cam_matches.dedup_by(|later, earlier| later.ref_idx == earlier.ref_idx);
 
         debug!(
-            "Camera 0 to camera {cam_i}: {} epipolar matches (out of {})",
+            "Камера 0 → {cam_i}: {} пар из {} запросов (отсечено полосой {killed_band}, коридором {killed_depth}, ratio {killed_ratio})",
             cam_matches.len(),
             cam_descriptors.len()
         );
@@ -961,6 +1017,25 @@ per_feature_residuals: {{}}
             640.0 + 1000.0 * x_cam / z_cam,
             400.0 + 1000.0 * y_cam / z_cam,
         )
+    }
+
+    /// Коридор глубин должен мерить именно то, что ожидает калибровка:
+    /// Z вдоль оси камеры 0, в единицах трансляции рига.
+    #[test]
+    fn pair_depth_matches_synthetic_geometry() {
+        let export = synthetic_export(0.5);
+        let p0 = pixel(0.0, 0.0, 2.0);
+        let p1 = pixel(-0.5, 0.0, 2.0);
+        let depth = pair_depth_mm(&p0, &p1, &export, 0, 1).expect("глубина");
+        assert!((depth - 2.0).abs() < 1e-6, "глубина {depth}");
+
+        // Тот же пиксель в обеих камерах — лучи параллельны, глубины нет.
+        assert!(pair_depth_mm(&p0, &p0, &export, 0, 1).is_none());
+
+        // Сдвиг вдоль эпиполярной линии меняет глубину, а не оставляет её.
+        let shifted = pixel(-0.7, 0.0, 2.0);
+        let depth_shifted = pair_depth_mm(&p0, &shifted, &export, 0, 1).expect("глубина");
+        assert!((depth_shifted - 2.0).abs() > 0.1, "глубина {depth_shifted}");
     }
 
     #[test]

@@ -68,11 +68,16 @@ impl SamplePlan {
             .min_by_key(|(_, n)| **n)
             .map(|(i, _)| i)
             .unwrap_or(0);
+        let max_skew_micros = (max_pair_skew_ms * 1000.0).round() as i64;
+        // Окно поиска не может быть уже порога приёмки: иначе кадр со скосом
+        // в пределах max_pair_skew возвращался бы как Gap и порог не работал.
+        let search_window_micros =
+            ((pair_search_frames * frame_interval as f64).round() as i64).max(max_skew_micros);
         Ok(Self {
             reference,
             step_frames: frame_step.max(1),
-            search_window_micros: (pair_search_frames * frame_interval as f64).round() as i64,
-            max_skew_micros: (max_pair_skew_ms * 1000.0).round() as i64,
+            search_window_micros,
+            max_skew_micros,
             offsets_micros: offsets_seconds
                 .into_iter()
                 .map(|s| (s * 1e6) as i64)
@@ -93,6 +98,17 @@ enum SampleOutcome {
     EndOfStream,
 }
 
+/// Цель для камеры `cam`: тот же момент содержимого, что у опорной, но в её
+/// собственной шкале PTS (офсеты камер сдвигают оси).
+fn pair_target(plan: &SamplePlan, cam: usize, t_ref: i64) -> i64 {
+    plan.offsets_micros[cam] + (t_ref - plan.offsets_micros[plan.reference])
+}
+
+/// Проходит ли скос порог приёмки пары.
+fn skew_accepted(plan: &SamplePlan, skew_micros: i64) -> bool {
+    skew_micros <= plan.max_skew_micros
+}
+
 /// Взять текущий кадр опорной камеры и ближайшие к нему кадры остальных.
 ///
 /// Скос — фактическая разница PTS между кадрами камер, а не расстояние каждой
@@ -105,12 +121,11 @@ fn next_sample(players: &mut [VideoPlayer], plan: &SamplePlan) -> Result<SampleO
     let mut skew_micros = 0i64;
     // Офсеты камер сдвигают их собственные оси: цель для каждой камеры — тот же
     // момент содержимого, что у опорной, но в её шкале PTS.
-    let elapsed = t_ref - plan.offsets_micros[reference];
     for cam in 0..players.len() {
         if cam == reference {
             continue;
         }
-        let target = plan.offsets_micros[cam] + elapsed;
+        let target = pair_target(plan, cam, t_ref);
         match players[cam]
             .frame_nearest(target, plan.search_window_micros)
             .map_err(|e| e.to_string())?
@@ -120,7 +135,7 @@ fn next_sample(players: &mut [VideoPlayer], plan: &SamplePlan) -> Result<SampleO
                     return Err(format!("Камера {cam} не сообщает PTS кадра"));
                 };
                 let skew = (pts - target).abs();
-                if skew > plan.max_skew_micros {
+                if !skew_accepted(plan, skew) {
                     return Ok(SampleOutcome::Gap {
                         reason: format!("камера {cam}: скос {:.1} мс", skew as f64 / 1e3),
                     });
@@ -213,8 +228,8 @@ pub fn run_calibration(
     // 16.1/16.2: порядок камер, identity и совпадение разрешения.
     check_camera_inputs(&video_players, config.cameras.iter().map(|c| c.video_path.clone()))?;
 
-    // Офсеты применяются через временную сетку ниже; здесь только проверяем,
-    // что они не выходят за пределы клипа.
+    // Офсеты применяются при поиске пары ниже; здесь только проверяем, что они
+    // не выходят за пределы клипа.
     for (i, camera) in config.cameras.iter().enumerate() {
         let duration = video_players[i].length_in_seconds();
         if camera.start_time_in_seconds < 0.0 || camera.start_time_in_seconds >= duration {
@@ -243,15 +258,15 @@ pub fn run_calibration(
     // Ось времени — фактические кадры опорной камеры: цель по построению
     // не попадает в дырку, а скос пары измеряется и проверяется.
     let offset_ref = plan.offsets_micros[plan.reference];
-    let reference_name = plan.reference;
+    let reference_idx = plan.reference;
     if let Err(e) =
-        video_players[reference_name].seek_to_time(config.cameras[reference_name].start_time_in_seconds)
+        video_players[reference_idx].seek_to_time(config.cameras[reference_idx].start_time_in_seconds)
     {
         return Err(format!(
-            "Не удалось встать на офсет опорной камеры {reference_name}: {e}"
+            "Не удалось встать на офсет опорной камеры {reference_idx}: {e}"
         ));
     }
-    info!("Опорная камера для оси времени: {reference_name}");
+    info!("Опорная камера для оси времени: {reference_idx}");
 
     let mut sample_idx: usize = 0;
     let mut skipped_gap: usize = 0;
@@ -272,7 +287,7 @@ pub fn run_calibration(
                     images.iter().map(|i| i.to_luma8()).collect();
                 if duration_seconds.is_finite() && duration_seconds > 0.0 {
                     let span = (duration_seconds * 1e6 - offset_ref as f64).max(1.0);
-                    let done = video_players[reference_name]
+                    let done = video_players[reference_idx]
                         .current_pts_micros()
                         .map(|p| (p - offset_ref) as f64)
                         .unwrap_or(0.0);
@@ -694,7 +709,7 @@ fn apply_mask<T: Copy>(list: &[T], mask: &[bool]) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::clear_previous_clouds;
-    use super::SamplePlan;
+    use super::{SamplePlan, pair_target, skew_accepted};
 
     /// 17.5: чистим только облака прошлых прогонов, посторонние файлы не трогаем.
     #[test]
@@ -748,6 +763,37 @@ mod tests {
     fn rejects_non_positive_search_and_skew() {
         assert!(SamplePlan::new(1, &[30.0], &[10], [0.0], 0.0, 25.0).is_err());
         assert!(SamplePlan::new(1, &[30.0], &[10], [0.0], 1.5, 0.0).is_err());
+    }
+
+    #[test]
+    fn pair_target_applies_camera_offsets() {
+        let plan = SamplePlan::new(1, &[30.0, 30.0], &[1000, 1000], [0.0667, 0.0333], 1.5, 25.0)
+            .expect("план");
+        // Опорная — камера 1 (при равных total_frames выигрывает меньший индекс,
+        // но здесь меньше кадров ни у кого, поэтому опорной остаётся 0).
+        let t_ref = 1_000_000;
+        assert_eq!(pair_target(&plan, 0, t_ref), t_ref);
+        // Для второй камеры тот же момент содержимого сдвинут на разницу офсетов.
+        assert_eq!(
+            pair_target(&plan, 1, t_ref),
+            1_000_000 - 66_700 + 33_300
+        );
+    }
+
+    #[test]
+    fn skew_threshold_is_inclusive() {
+        let plan = SamplePlan::new(1, &[30.0], &[10], [0.0], 1.5, 25.0).expect("план");
+        assert!(skew_accepted(&plan, 25_000));
+        assert!(skew_accepted(&plan, 24_999));
+        assert!(!skew_accepted(&plan, 25_001));
+    }
+
+    #[test]
+    fn search_window_is_never_narrower_than_the_skew_threshold() {
+        // 1.5 кадра при 30 fps = 50 мс, порог 80 мс → окно должно вырасти до 80 мс.
+        let plan = SamplePlan::new(1, &[30.0], &[10], [0.0], 1.5, 80.0).expect("план");
+        assert_eq!(plan.search_window_micros, 80_000);
+        assert_eq!(plan.max_skew_micros, 80_000);
     }
 
     #[test]

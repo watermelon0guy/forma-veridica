@@ -208,8 +208,38 @@ impl ReconstructionConfig {
             return Err("frame_step должен быть больше нуля".to_owned());
         }
 
-        if self.params.epipolar_threshold_px <= 0.0 {
-            return Err("epipolar_threshold_px должен быть больше нуля".to_owned());
+        if !(self.params.epipolar_threshold_px > 0.0)
+            || !self.params.epipolar_threshold_px.is_finite()
+        {
+            return Err("epipolar_threshold_px должен быть положительным числом".to_owned());
+        }
+
+        // NaN прошёл бы сравнение `d >= NaN == false` и молча выключил гейт.
+        if !(self.params.seed_band_px > 0.0) || !self.params.seed_band_px.is_finite() {
+            return Err("seed_band_px должен быть положительным числом".to_owned());
+        }
+
+        if !(self.params.pair_search_frames > 0.0) || !self.params.pair_search_frames.is_finite() {
+            return Err("pair_search_frames должен быть положительным числом".to_owned());
+        }
+
+        if !(self.params.max_pair_skew_ms > 0.0) || !self.params.max_pair_skew_ms.is_finite() {
+            return Err("max_pair_skew_ms должен быть положительным числом".to_owned());
+        }
+
+        for (name, value) in [
+            ("depth_min_mm", self.params.depth_min_mm),
+            ("depth_max_mm", self.params.depth_max_mm),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("{name} должен быть неотрицательным числом"));
+            }
+        }
+        if self.params.depth_min_mm > 0.0
+            && self.params.depth_max_mm > 0.0
+            && self.params.depth_min_mm >= self.params.depth_max_mm
+        {
+            return Err("depth_min_mm должен быть меньше depth_max_mm".to_owned());
         }
 
         if self.params.lk_window < 3 || self.params.lk_window % 2 == 0 {

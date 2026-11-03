@@ -333,13 +333,20 @@ impl VideoPlayer {
         }
 
         // Кандидат «снизу» (последний до цели) и «сверху» (первый после).
-        let mut below: Option<(i64, VideoFrame)> = None;
-        let mut above: Option<(i64, VideoFrame)> = None;
+        // `None` вместо кадра означает «текущий кадр»: он тоже участвует в
+        // выборе, иначе при дырке во времени отдавался бы более далёкий
+        // следующий кадр, а скос пары завышался бы на пол-интервала.
+        let mut below: Option<(i64, Option<VideoFrame>)> = None;
+        let mut above: Option<(i64, Option<VideoFrame>)> = None;
         if let Some((pts, frame)) = self.lookahead.take() {
             if pts < target_micros {
-                below = Some((pts, frame));
+                below = Some((pts, Some(frame)));
             } else {
-                above = Some((pts, frame));
+                above = Some((pts, Some(frame)));
+            }
+        } else if let Some(cur) = self.current_pts_micros {
+            if cur < target_micros {
+                below = Some((cur, None));
             }
         }
 
@@ -347,9 +354,9 @@ impl VideoPlayer {
             match self.decode_next_frame()? {
                 Some((frame, Some(pts))) => {
                     if pts < target_micros {
-                        below = Some((pts, frame));
+                        below = Some((pts, Some(frame)));
                     } else {
-                        above = Some((pts, frame));
+                        above = Some((pts, Some(frame)));
                     }
                 }
                 // PTS неизвестен (битый поток) — отдаём кадр как есть.
@@ -371,14 +378,20 @@ impl VideoPlayer {
 
         let (pts, frame) = if choose_above {
             let (pa, frame) = above.take().expect("проверено выше");
-            (pa, frame)
+            (pa, frame.expect("сверху всегда реальный кадр"))
         } else {
             let (pb, frame) = below.take().expect("проверено выше");
             if let Some((pa, above_frame)) = above.take() {
                 // Декодирован, но не нужен сейчас — не декодируем его снова.
-                self.lookahead = Some((pa, above_frame));
+                if let Some(f) = above_frame {
+                    self.lookahead = Some((pa, f));
+                }
             }
-            (pb, frame)
+            match frame {
+                Some(f) => (pb, f),
+                // Текущий кадр уже стоит на месте: картинку не трогаем.
+                None => return Ok(self.classify(pb, target_micros, tolerance_micros)),
+            }
         };
 
         let image = rgb_frame_to_dynamic_image(&frame)?;
