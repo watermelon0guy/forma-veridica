@@ -3,38 +3,43 @@ use lib_cv::calibration::{
     calibrate_camera, calibrate_multiple_with_inrinsics, update_correspondes_views, update_rigs,
 };
 use lib_cv::reconstruction::{
-    PointCloud, add_color_to_point_cloud, filter_matches_by_epipolar,
+    MatchOptions, PointCloud, add_color_to_point_cloud, filter_matches_by_epipolar,
     filter_point_cloud_by_confidence, gather_points_2d_from_matches,
     match_with_epipolar_constraint, min_visible_match_set, save_point_cloud,
     track_points_optical_flow_all, triangulate_points_multiple, undistort_points,
 };
-use lib_cv::video::{Advance, VideoPlayer};
-use log::{info, warn};
+use lib_cv::video::{Advance, VideoError, VideoPlayer};
+use log::{debug, info, warn};
 use std::path::Path;
 use vision_calibration::core::{CorrespondenceView, NoMeta, RigView};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
 use crate::config::{CalibrationConfig, ReconstructionConfig};
 
-/// Общая временная сетка для всех камер: `target(k, i) = offset_i + k · step`.
+/// План выборки: ось времени строится по **фактическим** кадрам опорной камеры.
 ///
-/// Шаг считается целочисленно из номинальной частоты и умножается на номер
-/// сэмпла (без накопления ошибки). Цели — абсолютные моменты времени, а не
-/// индексы кадров, поэтому камеры с разной фактической частотой (VFR) остаются
-/// согласованными: кадр для каждой выбирается по ближайшему PTS.
-struct SampleGrid {
-    step_micros: i64,
+/// Раньше сетка целей была синтетической (`offset + k·шаг`), и в клипах с
+/// дефицитом пакетов (exp_2 — половина межкадровых интервалов удвоена) цель
+/// регулярно попадала в дырку: сэмпл пропадал, причём именно в рваных участках.
+struct SamplePlan {
+    /// Камера, по кадрам которой идёт отсчёт (у неё меньше всего кадров).
+    reference: usize,
+    step_frames: u64,
+    /// Радиус поиска пары для остальных камер.
+    search_window_micros: i64,
+    /// Порог приёмки пары по скосу времени между камерами.
+    max_skew_micros: i64,
     offsets_micros: Vec<i64>,
-    tolerances_micros: Vec<i64>,
 }
 
-impl SampleGrid {
-    /// Шаг берётся от **минимальной** частоты: иначе у более медленной камеры
-    /// цель попадает между её кадрами и половина сэмплов теряется.
+impl SamplePlan {
     fn new(
         frame_step: u64,
         fps_per_camera: &[f32],
+        total_frames: &[u64],
         offsets_seconds: impl IntoIterator<Item = f64>,
+        pair_search_frames: f64,
+        max_pair_skew_ms: f64,
     ) -> Result<Self, String> {
         let mut min_fps = f32::INFINITY;
         for fps in fps_per_camera {
@@ -49,37 +54,130 @@ impl SampleGrid {
         if frame_interval <= 0 {
             return Err("Некорректная частота кадров".into());
         }
-        let step_micros = frame_interval * frame_step.max(1) as i64;
-        if step_micros <= 0 {
-            return Err("Шаг выборки получился нулевым".into());
+        if !(pair_search_frames > 0.0) {
+            return Err("pair_search_frames должен быть больше нуля".into());
         }
+        if !(max_pair_skew_ms > 0.0) {
+            return Err("max_pair_skew_ms должен быть больше нуля".into());
+        }
+        // Опорная — камера с наименьшим числом кадров: её кадры задают ось.
+        let reference = total_frames
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .min_by_key(|(_, n)| **n)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
         Ok(Self {
-            step_micros,
+            reference,
+            step_frames: frame_step.max(1),
+            search_window_micros: (pair_search_frames * frame_interval as f64).round() as i64,
+            max_skew_micros: (max_pair_skew_ms * 1000.0).round() as i64,
             offsets_micros: offsets_seconds
                 .into_iter()
                 .map(|s| (s * 1e6) as i64)
                 .collect(),
-            // Допуск — полкадра своей камеры: у медленной он больше.
-            tolerances_micros: fps_per_camera
-                .iter()
-                .map(|f| {
-                    if *f > 0.0 {
-                        (0.5e6 / *f as f64) as i64
-                    } else {
-                        frame_interval / 2
-                    }
-                })
-                .collect(),
         })
     }
+}
 
-    fn target(&self, sample: u64, camera: usize) -> i64 {
-        self.offsets_micros[camera] + self.step_micros * sample as i64
-    }
+/// Результат одного шага выборки.
+enum SampleOutcome {
+    Sample {
+        images: Vec<image::DynamicImage>,
+        skew_micros: i64,
+    },
+    Gap {
+        reason: String,
+    },
+    EndOfStream,
+}
 
-    fn tolerance(&self, camera: usize) -> i64 {
-        self.tolerances_micros[camera]
+/// Взять текущий кадр опорной камеры и ближайшие к нему кадры остальных.
+///
+/// Скос — фактическая разница PTS между кадрами камер, а не расстояние каждой
+/// из них до синтетической цели: только он превращается в ошибку глубины.
+fn next_sample(players: &mut [VideoPlayer], plan: &SamplePlan) -> Result<SampleOutcome, String> {
+    let reference = plan.reference;
+    let Some(t_ref) = players[reference].current_pts_micros() else {
+        return Err("Опорная камера не сообщает PTS кадра".into());
+    };
+    let mut skew_micros = 0i64;
+    // Офсеты камер сдвигают их собственные оси: цель для каждой камеры — тот же
+    // момент содержимого, что у опорной, но в её шкале PTS.
+    let elapsed = t_ref - plan.offsets_micros[reference];
+    for cam in 0..players.len() {
+        if cam == reference {
+            continue;
+        }
+        let target = plan.offsets_micros[cam] + elapsed;
+        match players[cam]
+            .frame_nearest(target, plan.search_window_micros)
+            .map_err(|e| e.to_string())?
+        {
+            Advance::Frame { pts_micros } => {
+                let Some(pts) = pts_micros else {
+                    return Err(format!("Камера {cam} не сообщает PTS кадра"));
+                };
+                let skew = (pts - target).abs();
+                if skew > plan.max_skew_micros {
+                    return Ok(SampleOutcome::Gap {
+                        reason: format!("камера {cam}: скос {:.1} мс", skew as f64 / 1e3),
+                    });
+                }
+                skew_micros = skew_micros.max(skew);
+            }
+            Advance::Gap {
+                got_micros,
+                target_micros,
+            } => {
+                return Ok(SampleOutcome::Gap {
+                    reason: format!(
+                        "камера {cam}: у цели {:.1} мс ближайший кадр {:.1} мс",
+                        target_micros as f64 / 1e3,
+                        got_micros as f64 / 1e3
+                    ),
+                });
+            }
+            Advance::EndOfStream => return Ok(SampleOutcome::EndOfStream),
+        }
     }
+    let images = players
+        .iter()
+        .map(|p| p.dynamic_image().clone())
+        .collect::<Vec<_>>();
+    Ok(SampleOutcome::Sample {
+        images,
+        skew_micros,
+    })
+}
+
+/// Сдвинуть опорную камеру на `step_frames` фактических кадров.
+/// `false` — поток закончился.
+fn advance_reference(players: &mut [VideoPlayer], plan: &SamplePlan) -> Result<bool, String> {
+    for _ in 0..plan.step_frames {
+        match players[plan.reference].update_frame() {
+            Ok(()) => {}
+            Err(VideoError::EndOfStream) => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(true)
+}
+
+/// Гистограмма фактического скоса: по ней и выбирается `max_pair_skew_ms`.
+fn log_skew_stats(skews: &mut [i64]) {
+    if skews.is_empty() {
+        return;
+    }
+    skews.sort_unstable();
+    let n = skews.len();
+    info!(
+        "Скос времени между камерами, мс: медиана {:.1}, p95 {:.1}, max {:.1} (n={n})",
+        skews[n / 2] as f64 / 1e3,
+        skews[(n * 95) / 100] as f64 / 1e3,
+        skews[n - 1] as f64 / 1e3
+    );
 }
 
 /// Полный прогон калибровки по конфигу: чтение видео, детекция ChArUco,
@@ -132,69 +230,76 @@ pub fn run_calibration(
         .map(|p| p.length_in_seconds())
         .fold(f64::INFINITY, f64::min);
     let fps_per_camera: Vec<f32> = video_players.iter().map(|p| p.nominal_fps()).collect();
-    let grid = SampleGrid::new(
+    let total_frames: Vec<u64> = video_players.iter().map(|p| p.total_frames()).collect();
+    let plan = SamplePlan::new(
         config.frame_step,
         &fps_per_camera,
+        &total_frames,
         config.cameras.iter().map(|c| c.start_time_in_seconds),
+        config.pair_search_frames,
+        config.max_pair_skew_ms,
     )?;
 
-    // Кадры выбираются по PTS-сетке: все камеры берут кадр, ближайший к одному
-    // и тому же моменту времени. Сэмпл принимается только целиком.
+    // Ось времени — фактические кадры опорной камеры: цель по построению
+    // не попадает в дырку, а скос пары измеряется и проверяется.
+    let offset_ref = plan.offsets_micros[plan.reference];
+    let reference_name = plan.reference;
+    if let Err(e) =
+        video_players[reference_name].seek_to_time(config.cameras[reference_name].start_time_in_seconds)
+    {
+        return Err(format!(
+            "Не удалось встать на офсет опорной камеры {reference_name}: {e}"
+        ));
+    }
+    info!("Опорная камера для оси времени: {reference_name}");
+
     let mut sample_idx: usize = 0;
     let mut skipped_gap: usize = 0;
-    let mut sample: u64 = 0;
+    let mut skews: Vec<i64> = Vec::new();
     loop {
-        let mut cams_imgs = Vec::with_capacity(video_players.len());
-        let mut complete = true;
-        let mut ended = false;
-        for (cam, player) in video_players.iter_mut().enumerate() {
-            match player
-                .frame_nearest(grid.target(sample, cam), grid.tolerance(cam))
-                .map_err(|e| e.to_string())?
-            {
-                Advance::Frame { .. } => cams_imgs.push(player.dynamic_image().to_luma8()),
-                Advance::Gap { .. } => {
-                    skipped_gap += 1;
-                    complete = false;
-                    break;
+        match next_sample(&mut video_players, &plan)? {
+            SampleOutcome::EndOfStream => break,
+            SampleOutcome::Gap { reason } => {
+                skipped_gap += 1;
+                debug!("Пропуск сэмпла: {reason}");
+            }
+            SampleOutcome::Sample {
+                images,
+                skew_micros,
+            } => {
+                skews.push(skew_micros);
+                let cams_imgs: Vec<image::GrayImage> =
+                    images.iter().map(|i| i.to_luma8()).collect();
+                if duration_seconds.is_finite() && duration_seconds > 0.0 {
+                    let span = (duration_seconds * 1e6 - offset_ref as f64).max(1.0);
+                    let done = video_players[reference_name]
+                        .current_pts_micros()
+                        .map(|p| (p - offset_ref) as f64)
+                        .unwrap_or(0.0);
+                    on_progress((done / span).clamp(0.0, 1.0) as f32);
                 }
-                Advance::EndOfStream => {
-                    ended = true;
-                    complete = false;
-                    break;
-                }
+                update_rigs(
+                    &mut img_rigs,
+                    &cams_imgs,
+                    &charuco_board,
+                    &config.detection,
+                    &config.dataset,
+                );
+                update_correspondes_views(
+                    &mut correspondence_views,
+                    &cams_imgs,
+                    &charuco_board,
+                    &config.detection,
+                    &config.dataset,
+                );
+                sample_idx += 1;
             }
         }
-        if !complete {
-            if ended {
-                break;
-            }
-            sample += 1;
-            continue;
+        if !advance_reference(&mut video_players, &plan)? {
+            break;
         }
-
-        if duration_seconds.is_finite() && duration_seconds > 0.0 {
-            let t = (grid.target(sample, 0) as f64 / 1e6) / duration_seconds;
-            on_progress(t.clamp(0.0, 1.0) as f32);
-        }
-
-        update_rigs(
-            &mut img_rigs,
-            &cams_imgs,
-            &charuco_board,
-            &config.detection,
-            &config.dataset,
-        );
-        update_correspondes_views(
-            &mut correspondence_views,
-            &cams_imgs,
-            &charuco_board,
-            &config.detection,
-            &config.dataset,
-        );
-        sample_idx += 1;
-        sample += 1;
     }
+    log_skew_stats(&mut skews);
     info!(
         "Калибровка: обработано {sample_idx} полных сэмплов (пропущено по гэпам: {skipped_gap})"
     );
@@ -271,40 +376,48 @@ pub fn run_reconstruction(
         }
     }
 
-    // --- Сетка выборки (нужна уже для кадра 0) ---
+    // --- План выборки (нужен уже для кадра 0) ---
     let duration_seconds = players
         .iter()
         .map(|p| p.length_in_seconds())
         .fold(f64::INFINITY, f64::min);
     let fps_per_camera: Vec<f32> = players.iter().map(|p| p.nominal_fps()).collect();
-    let grid = SampleGrid::new(
+    let total_frames: Vec<u64> = players.iter().map(|p| p.total_frames()).collect();
+    let plan = SamplePlan::new(
         config.params.frame_step,
         &fps_per_camera,
+        &total_frames,
         config.cameras.iter().map(|c| c.start_time_in_seconds),
+        config.params.pair_search_frames,
+        config.params.max_pair_skew_ms,
     )?;
+    let reference = plan.reference;
+    let offset_ref = plan.offsets_micros[reference];
+    if let Err(e) = players[reference].seek_to_time(config.cameras[reference].start_time_in_seconds) {
+        return Err(format!(
+            "Не удалось встать на офсет опорной камеры {reference}: {e}"
+        ));
+    }
+    info!("Опорная камера для оси времени: {reference}");
 
-    // --- Первый кадр: SIFT + matching ---
-    let mut first_frames = Vec::with_capacity(players.len());
-    for (cam, player) in players.iter_mut().enumerate() {
-        match player
-            .frame_nearest(grid.target(0, cam), grid.tolerance(cam))
-            .map_err(|e| e.to_string())?
-        {
-            Advance::Frame { .. } => first_frames.push(player.dynamic_image().clone()),
-            Advance::Gap { .. } => {
-                return Err(format!("Кадр 0 камеры {cam} не найден (гэп во времени)"))
-            }
-            Advance::EndOfStream => {
-                return Err(format!("Клип камеры {cam} пуст"))
-            }
-        }
+    // --- Первый кадр ---
+    let first_frames = match next_sample(&mut players, &plan)? {
+        SampleOutcome::Sample { images, .. } => images,
+        SampleOutcome::Gap { reason } => return Err(format!("Кадр 0 недоступен: {reason}")),
+        SampleOutcome::EndOfStream => return Err("Клип пуст: кадра 0 нет".into()),
+    };
+    // Следующий сэмпл цикла должен стать кадром `frame_step`, а не повторить нулевой.
+    if !advance_reference(&mut players, &plan)? {
+        return Err("В клипе опорной камеры нет кадров после нулевого".into());
     }
 
-    let (all_matches, all_keypoints) = match_with_epipolar_constraint(
-        &first_frames,
-        &calibration_data,
-        config.params.epipolar_threshold_px,
-    );
+    let match_options = MatchOptions {
+        band_px: config.params.seed_band_px,
+        depth_min_mm: config.params.depth_min_mm,
+        depth_max_mm: config.params.depth_max_mm,
+    };
+    let (all_matches, all_keypoints) =
+        match_with_epipolar_constraint(&first_frames, &calibration_data, &match_options);
 
     let filtered_matches = min_visible_match_set(&all_matches, all_keypoints[0].len());
 
@@ -374,50 +487,45 @@ pub fn run_reconstruction(
     )
     .map_err(|e| e.to_string())?;
 
+    if duration_seconds.is_finite() && duration_seconds > 0.0 {
+        let span = (duration_seconds * 1e6 - offset_ref as f64).max(1.0);
+        let done = players[reference]
+            .current_pts_micros()
+            .map(|p| (p - offset_ref) as f64)
+            .unwrap_or(0.0);
+        on_progress((done / span).clamp(0.0, 1.0) as f32);
+    }
+
     // --- Готовимся к optical flow ---
     let mut prev_frames = first_frames;
     // Для optical flow нужны ИСКАЖЁННЫЕ координаты (трекинг по сырым кадрам)
     let mut prev_points = points_2d_raw;
 
-    // --- Цикл по оставшимся кадрам ---
-    // Кадры берутся по общей временной сетке: все камеры — ближайший к одному
-    // и тому же моменту кадр (см. `SampleGrid`). Раньше камеры двигались
-    // независимыми `rewind_forward(frame_step)`, что на VFR расходилось.
+    // --- Цикл по кадрам ---
+    // Ось времени — фактические кадры опорной камеры; остальные камеры дают
+    // пару с минимальным скосом.
     let mut frame_idx: usize = 1;
     let mut empty_frames: usize = 0;
     let mut skipped_gap: usize = 0;
-    let mut sample: u64 = 1;
+    let mut skews: Vec<i64> = Vec::new();
 
     loop {
-        let mut curr_frames = Vec::with_capacity(players.len());
-        let mut complete = true;
-        let mut ended = false;
-        for (cam, player) in players.iter_mut().enumerate() {
-            match player
-                .frame_nearest(grid.target(sample, cam), grid.tolerance(cam))
-                .map_err(|e| e.to_string())?
-            {
-                Advance::Frame { .. } => curr_frames.push(player.dynamic_image().clone()),
-                Advance::Gap { .. } => {
-                    skipped_gap += 1;
-                    complete = false;
+        let (curr_frames, skew_micros) = match next_sample(&mut players, &plan)? {
+            SampleOutcome::EndOfStream => break,
+            SampleOutcome::Gap { reason } => {
+                skipped_gap += 1;
+                debug!("Пропуск сэмпла: {reason}");
+                if !advance_reference(&mut players, &plan)? {
                     break;
                 }
-                Advance::EndOfStream => {
-                    ended = true;
-                    complete = false;
-                    break;
-                }
+                continue;
             }
-        }
-        if !complete {
-            if ended {
-                break;
-            }
-            sample += 1;
-            continue;
-        }
-        sample += 1;
+            SampleOutcome::Sample {
+                images,
+                skew_micros,
+            } => (images, skew_micros),
+        };
+        skews.push(skew_micros);
 
         let prev_gray: Vec<_> = prev_frames.iter().map(|f| f.to_luma8()).collect();
         let curr_gray: Vec<_> = curr_frames.iter().map(|f| f.to_luma8()).collect();
@@ -480,17 +588,19 @@ pub fn run_reconstruction(
         frame_idx += 1;
 
         if duration_seconds.is_finite() && duration_seconds > 0.0 {
-            let offset = grid.offsets_micros[0];
-            let span = (duration_seconds * 1e6 - offset as f64).max(1.0);
-            let done = players[0]
+            let span = (duration_seconds * 1e6 - offset_ref as f64).max(1.0);
+            let done = players[reference]
                 .current_pts_micros()
-                .map(|p| (p - offset) as f64)
+                .map(|p| (p - offset_ref) as f64)
                 .unwrap_or(0.0);
             on_progress((done / span).clamp(0.0, 1.0) as f32);
         }
-        // Явного break здесь нет: цикл завершается, когда rewind_forward
-        // упрётся в конец видео (7.8), и последний сэмпл уже обработан.
+
+        if !advance_reference(&mut players, &plan)? {
+            break;
+        }
     }
+    log_skew_stats(&mut skews);
 
     if frame_idx <= 1 && skipped_gap > 0 {
         return Err(format!(
@@ -584,6 +694,7 @@ fn apply_mask<T: Copy>(list: &[T], mask: &[bool]) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::clear_previous_clouds;
+    use super::SamplePlan;
 
     /// 17.5: чистим только облака прошлых прогонов, посторонние файлы не трогаем.
     #[test]
@@ -604,5 +715,43 @@ mod tests {
         assert!(!dir.join("frame_0007.ply").exists());
         assert!(dir.join("keep.txt").exists());
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn reference_camera_has_fewest_frames() {
+        let plan = SamplePlan::new(
+            5,
+            &[30.0, 30.0],
+            &[1000, 900],
+            [0.0, 0.0],
+            1.5,
+            25.0,
+        )
+        .expect("план");
+        assert_eq!(plan.reference, 1);
+        assert_eq!(plan.step_frames, 5);
+        // 1.5 кадра при 30 fps — это 50 мс.
+        assert_eq!(plan.search_window_micros, 50_000);
+        assert_eq!(plan.max_skew_micros, 25_000);
+    }
+
+    #[test]
+    fn unknown_frame_counts_fall_back_to_first_camera() {
+        let plan = SamplePlan::new(1, &[25.0, 50.0], &[0, 0], [0.0, 0.0], 1.0, 20.0)
+            .expect("план");
+        assert_eq!(plan.reference, 0);
+        // Окно считается по самой медленной камере: 1 кадр при 25 fps = 40 мс.
+        assert_eq!(plan.search_window_micros, 40_000);
+    }
+
+    #[test]
+    fn rejects_non_positive_search_and_skew() {
+        assert!(SamplePlan::new(1, &[30.0], &[10], [0.0], 0.0, 25.0).is_err());
+        assert!(SamplePlan::new(1, &[30.0], &[10], [0.0], 1.5, 0.0).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_frame_rate() {
+        assert!(SamplePlan::new(1, &[0.0, 0.0], &[10, 10], [0.0, 0.0], 1.5, 25.0).is_err());
     }
 }

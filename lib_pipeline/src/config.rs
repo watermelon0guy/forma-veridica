@@ -4,11 +4,29 @@ use calib_targets::printable::CharucoTargetSpec;
 use lib_cv::calibration::{DatasetParams, DetectionParams, SolverParams};
 use serde::{Deserialize, Serialize};
 
+fn default_pair_search_frames() -> f64 {
+    1.5
+}
+
+fn default_max_pair_skew_ms() -> f64 {
+    25.0
+}
+
+fn default_seed_band_px() -> f64 {
+    3.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalibrationConfig {
     pub cameras: Vec<CameraConfig>,
     pub output_path: PathBuf,
     pub frame_step: u64,
+    /// Радиус поиска пары кадров второй камеры, в кадрах номинальной частоты.
+    #[serde(default = "default_pair_search_frames")]
+    pub pair_search_frames: f64,
+    /// Порог приёмки пары по скосу времени между кадрами камер, мс.
+    #[serde(default = "default_max_pair_skew_ms")]
+    pub max_pair_skew_ms: f64,
     pub charuco_board: CharucoTargetSpec,
     pub detection: DetectionParams,
     pub dataset: DatasetParams,
@@ -40,6 +58,8 @@ impl CalibrationConfig {
             cameras: Vec::new(),
             output_path: PathBuf::default(),
             frame_step: 5,
+            pair_search_frames: default_pair_search_frames(),
+            max_pair_skew_ms: default_max_pair_skew_ms(),
         }
     }
 
@@ -130,7 +150,22 @@ impl Default for ReconstructionConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconstructionParams {
     pub frame_step: u64,
+    /// Радиус поиска пары кадров второй камеры, в кадрах номинальной частоты.
+    #[serde(default = "default_pair_search_frames")]
+    pub pair_search_frames: f64,
+    /// Порог приёмки пары по скосу времени между кадрами камер, мс.
+    #[serde(default = "default_max_pair_skew_ms")]
+    pub max_pair_skew_ms: f64,
+    /// Порог эпиполярной фильтрации при трекинге (LK), px.
     pub epipolar_threshold_px: f64,
+    /// Полуширина полосы для приёмки СИДА при матчинге, px.
+    #[serde(default = "default_seed_band_px")]
+    pub seed_band_px: f64,
+    /// Коридор глубин по оси камеры 0, мм. 0 в обоих полях — выключено.
+    #[serde(default)]
+    pub depth_min_mm: f64,
+    #[serde(default)]
+    pub depth_max_mm: f64,
     pub lk_window: usize,
     pub lk_max_iterations: usize,
     pub lk_pyramid_levels: usize,
@@ -141,7 +176,12 @@ impl Default for ReconstructionParams {
     fn default() -> Self {
         Self {
             frame_step: 5,
+            pair_search_frames: default_pair_search_frames(),
+            max_pair_skew_ms: default_max_pair_skew_ms(),
             epipolar_threshold_px: 15.0,
+            seed_band_px: default_seed_band_px(),
+            depth_min_mm: 0.0,
+            depth_max_mm: 0.0,
             lk_window: 13,
             lk_max_iterations: 30,
             lk_pyramid_levels: 3,

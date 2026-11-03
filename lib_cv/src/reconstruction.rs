@@ -732,11 +732,73 @@ fn detect_sift_features(img: &image::DynamicImage) -> (Vec<KeyPoint>, Vec<Vec<f3
     (keypoints, descriptors)
 }
 
+/// Параметры воронки матчинга.
+#[derive(Debug, Clone, Copy)]
+pub struct MatchOptions {
+    /// Полуширина полосы вокруг эпиполярной линии, px.
+    pub band_px: f64,
+    /// Коридор глубин по оси камеры 0, мм. `0` в обоих полях — выключено.
+    pub depth_min_mm: f64,
+    pub depth_max_mm: f64,
+}
+
+impl MatchOptions {
+    pub fn new(band_px: f64) -> Self {
+        Self {
+            band_px,
+            depth_min_mm: 0.0,
+            depth_max_mm: 0.0,
+        }
+    }
+
+    fn depth_enabled(&self) -> bool {
+        self.depth_min_mm > 0.0 || self.depth_max_mm > 0.0
+    }
+}
+
+/// Глубина точки по паре соответствий: пересечение двух лучей, Z в системе
+/// камеры 0 (мм — в тех же единицах, что и трансляция рига).
+///
+/// Эпиполярная полоса ортогональна ошибке вдоль линии, поэтому коридор глубин
+/// ловит именно то, что она пропускает.
+fn pair_depth_mm(p0: &Point2<f64>, p1: &Point2<f64>, export: &RigExtrinsicsExport) -> Option<f64> {
+    let k0 = export.cameras[0].k.k_matrix();
+    let k1 = export.cameras[1].k.k_matrix();
+    let x0 = k0.try_inverse()? * nalgebra::Vector3::new(p0.x, p0.y, 1.0);
+    let x1 = k1.try_inverse()? * nalgebra::Vector3::new(p1.x, p1.y, 1.0);
+    // T_C1_C0: x_cam1 = R · x_cam0 + t
+    let t_c1_c0 = &export.cam_se3_rig[1] * export.cam_se3_rig[0].inverse();
+    let r = t_c1_c0.rotation.to_rotation_matrix().into_inner();
+    let t = t_c1_c0.translation.vector;
+
+    let d0 = x0.normalize();
+    let d1 = (r.transpose() * x1).normalize();
+    // Центр камеры 1 в системе камеры 0.
+    let o1 = -(r.transpose() * t);
+    let w0 = -o1;
+
+    let b = d0.dot(&d1);
+    let d = d0.dot(&w0);
+    let e = d1.dot(&w0);
+    let denom = 1.0 - b * b;
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let s = (b * e - d) / denom;
+    let u = (e - b * d) / denom;
+    if !(s > 0.0) || !(u > 0.0) {
+        return None;
+    }
+    let point = d0 * s;
+    Some(point.z.abs())
+}
+
 pub fn match_with_epipolar_constraint(
     images: &[image::DynamicImage],
     export: &RigExtrinsicsExport,
-    epipolar_threshold_px: f64,
+    options: &MatchOptions,
 ) -> (Vec<Vec<FeatureMatch>>, Vec<Vec<KeyPoint>>) {
+    let epipolar_threshold_px = options.band_px;
     let num_cameras = images.len();
     if num_cameras < 2 {
         warn!("Need at least 2 images for matching");
@@ -778,8 +840,11 @@ pub fn match_with_epipolar_constraint(
     let ref_tree: ImmutableKdTree<f32, usize, SIFT_DIM, 32> =
         ImmutableKdTree::new_from_slice(&ref_arrays);
 
-    let knn_k: usize = 10;
-    let ratio_threshold: f32 = 0.75;
+    // kd-дерево возвращает КВАДРАТЫ расстояний, поэтому Lowe-ratio 0.75
+    // означает 0.75² = 0.5625. Раньше сравнивали квадраты с 0.75, то есть
+    // фактически 0.866 по расстояниям — тест был мягче задуманного.
+    let knn_k: usize = 64;
+    let ratio_threshold: f32 = 0.5625;
 
     let mut all_matches: Vec<Vec<FeatureMatch>> = Vec::with_capacity(num_cameras - 1);
 
@@ -798,9 +863,20 @@ pub fn match_with_epipolar_constraint(
                 let ref_idx = n.item as usize;
                 let p0 = undistorted_kps[0][ref_idx];
                 let d = epipolar_distance(&f, &p0, &p1);
-                if d < epipolar_threshold_px {
-                    candidates.push((ref_idx, n.distance));
+                if d >= epipolar_threshold_px {
+                    continue;
                 }
+                if options.depth_enabled() {
+                    let Some(depth) = pair_depth_mm(&p0, &p1, export) else {
+                        continue;
+                    };
+                    if depth < options.depth_min_mm
+                        || (options.depth_max_mm > 0.0 && depth > options.depth_max_mm)
+                    {
+                        continue;
+                    }
+                }
+                candidates.push((ref_idx, n.distance));
             }
 
             candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -821,6 +897,15 @@ pub fn match_with_epipolar_constraint(
                 });
             }
         }
+
+        // Один-к-одному: если на точку камеры 0 претендуют несколько точек
+        // камеры {cam_i}, оставляем лучшую по дескриптору, а не первую по индексу.
+        cam_matches.sort_by(|a, b| {
+            a.ref_idx
+                .cmp(&b.ref_idx)
+                .then(a.distance.partial_cmp(&b.distance).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        cam_matches.dedup_by(|later, earlier| later.ref_idx == earlier.ref_idx);
 
         debug!(
             "Camera 0 to camera {cam_i}: {} epipolar matches (out of {})",

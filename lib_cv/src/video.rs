@@ -310,11 +310,13 @@ impl VideoPlayer {
         target_micros: i64,
         tolerance_micros: i64,
     ) -> Result<Advance, VideoError> {
-        // Кадр, который уже стоит на месте и попадает в допуск, не трогаем:
-        // иначе первый сэмпл после `seek_to_time` уезжал бы на кадр вперёд.
+        // Кадр, который уже стоит на месте, не трогаем — но только если он
+        // заведомо БЛИЖАЙШИЙ: проверяем половину собственного интервала камеры,
+        // а не переданный радиус поиска. Иначе при допуске шире половины шага
+        // (нужно для поиска пары) тот же кадр отдавался бы на каждую цель.
         if self.lookahead.is_none() {
             if let Some(cur) = self.current_pts_micros {
-                if (target_micros - cur).abs() <= tolerance_micros {
+                if (target_micros - cur).abs() <= self.frame_interval_micros() / 2 {
                     return Ok(Advance::Frame {
                         pts_micros: Some(cur),
                     });
