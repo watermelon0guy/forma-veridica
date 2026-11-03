@@ -614,7 +614,7 @@ pub fn run_reconstruction(
             if outcome.ok {
                 track.accept(outcome.pos, outcome.fb_px, outcome.error);
             } else {
-                track.reject(config.params.max_lost_samples);
+                track.reject();
             }
         }
 
@@ -673,16 +673,17 @@ pub fn run_reconstruction(
             empty_frames += 1;
         }
 
+        // Строка таблицы = измерение. Потерянная точка своего измерения не
+        // имеет, поэтому в таблицу попадают только живые треки.
         for track in &tracks {
-            if !track.state.is_dead() {
+            if track.state.is_live() {
                 table.push(track, frame_idx as u64, Some(pts_micros));
             }
         }
 
         debug!(
-            "сэмпл {frame_idx}: живых {}, потерянных {}, мёртвых {}",
+            "сэмпл {frame_idx}: живых {}, мёртвых {}",
             tracks.iter().filter(|t| t.state.is_live()).count(),
-            tracks.iter().filter(|t| matches!(t.state, lib_cv::tracking::TrackState::Lost(_))).count(),
             tracks.iter().filter(|t| t.state.is_dead()).count(),
         );
         frame_idx += 1;
@@ -703,16 +704,11 @@ pub fn run_reconstruction(
     log_skew_stats(&mut skews);
 
     let alive = tracks.iter().filter(|t| t.state.is_live()).count();
-    let lost = tracks
-        .iter()
-        .filter(|t| matches!(t.state, lib_cv::tracking::TrackState::Lost(_)))
-        .count();
     info!(
-        "Треки: всего {}, живых {}, потерянных {}, мёртвых {}; строк в таблице {}",
+        "Треки: всего {}, живых {}, мёртвых {}; строк в таблице {}",
         tracks.len(),
         alive,
-        lost,
-        tracks.len() - alive - lost,
+        tracks.len() - alive,
         table.len()
     );
     table

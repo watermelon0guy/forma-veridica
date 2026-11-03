@@ -178,8 +178,6 @@ pub struct ReconstructionParams {
     pub anchor_fb_threshold_px: f32,
     /// Порог среднего фотометрического остатка LK; 0 — выключено.
     pub anchor_lk_error_max: f32,
-    /// Сколько подряд провалов LK переживает трек до состояния Dead.
-    pub max_lost_samples: u32,
     /// Коридор глубин по оси камеры 0, мм. 0 в обоих полях — выключено.
     pub depth_min_mm: f64,
     pub depth_max_mm: f64,
@@ -199,7 +197,6 @@ impl Default for ReconstructionParams {
             seed_ratio: 0.5625,
             anchor_fb_threshold_px: 1.0,
             anchor_lk_error_max: 30.0,
-            max_lost_samples: 10,
             depth_min_mm: 0.0,
             depth_max_mm: 0.0,
             lk_window: 13,
@@ -254,10 +251,6 @@ impl ReconstructionConfig {
         {
             return Err("anchor_fb_threshold_px должен быть положительным числом".to_owned());
         }
-        if self.params.max_lost_samples == 0 {
-            return Err("max_lost_samples должен быть больше нуля".to_owned());
-        }
-
         if !(self.params.sampling.pair_search_frames > 0.0) || !self.params.sampling.pair_search_frames.is_finite() {
             return Err("pair_search_frames должен быть положительным числом".to_owned());
         }

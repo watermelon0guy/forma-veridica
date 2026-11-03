@@ -1,20 +1,27 @@
 //! Таблица треков: тождество материальной точки во времени.
 //!
-//! Трекинг идёт не цепочкой «кадр→кадр» (ошибка копится и храповик гейтов
-//! съедает треки), а от **закреплённого кадра** с предсказанием предыдущей
-//! позиции. Состояние трека (`Live`/`Lost`/`Dead`) — отдельная сущность и не
-//! укорачивается гейтами: трек теряет статус только после M подряд провалов.
+//! Трекинг идёт **цепочкой от предыдущего сэмпла**: шаблон LK — кадр, на котором
+//! трек мерился в прошлый раз, а стартовая точка — его позиция оттуда. Якорный
+//! режим (сравнение с кадром 0) пробовали и выбросили: на смене внешнего вида
+//! объекта шаблон нулевого кадра перестаёт совпадать, и на exp_4 оставалось
+//! 12 живых треков из 7379 против 5448 при цепочке.
+//!
+//! Плата за цепочку — накопление ошибки вдоль прогона: соответствие всегда
+//! локальное (один шаг), с кадром 0 оно больше никак не сверяется.
+//!
+//! Состояние трека — `Live` или `Dead`: гейты не «придерживают» точку, один
+//! провал измерения закрывает трек навсегда.
 
 use std::fmt::Write as _;
 
 use nalgebra::Point2;
 use optical_flow_lk::{TrackStatus, build_pyramid, calc_optical_flow_ex};
 
-/// Состояние трека. `Lost(n)` — n подряд неудачных измерений подряд.
+/// Состояние трека. Провал измерения — сразу `Dead`: потерянная точка потеряна,
+/// второго шанса у неё нет.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackState {
     Live,
-    Lost(u32),
     Dead,
 }
 
@@ -73,18 +80,14 @@ impl Track {
         self.state = TrackState::Live;
     }
 
-    /// Отметить провал: `Lost(n)`, после `max_lost` подряд — `Dead`.
-    pub fn reject(&mut self, max_lost: u32) {
-        let failures = match self.state {
-            TrackState::Live => 1,
-            TrackState::Lost(n) => n + 1,
-            TrackState::Dead => return,
-        };
-        self.state = if failures >= max_lost.max(1) {
-            TrackState::Dead
-        } else {
-            TrackState::Lost(failures)
-        };
+    /// Отметить провал измерения: трек сразу мёртв.
+    ///
+    /// Отсрочки и повторных попыток нет намеренно. Позиция потерянной точки
+    /// заморожена на последнем удачном измерении, и попытка «дотянуть» её
+    /// следующим сэмплом либо возвращает точку с чужой идентичностью, либо
+    /// пишет в таблицу строки, которые не являются измерениями.
+    pub fn reject(&mut self) {
+        self.state = TrackState::Dead;
     }
 }
 
@@ -108,10 +111,13 @@ pub struct TrackOutcome {
     pub ok: bool,
 }
 
-/// Прогнать LK **от якорного кадра** к текущему с предсказанием, затем обратно
-/// для проверки согласованности.
+/// Прогнать LK **от предыдущего сэмпла** к текущему с предсказанием, затем
+/// обратно для проверки согласованности.
 ///
-/// Возвращает по одному измерению на трек, в том же порядке, что и точки.
+/// `anchor_pyramids` — кадры предыдущего сэмпла (на первом шаге — кадр 0, где
+/// выбраны сиды), `anchor_points` — позиции треков на нём, `predicted` — с чего
+/// начинать поиск. Возвращает по одному измерению на трек, в том же порядке,
+/// что и точки.
 pub fn track_from_anchor(
     anchor_pyramids: &[Vec<image::GrayImage>],
     current_pyramids: &[Vec<image::GrayImage>],
@@ -272,48 +278,44 @@ mod tests {
     }
 
     #[test]
-    fn lost_becomes_dead_after_max_failures() {
+    fn a_failed_measurement_kills_the_track_at_once() {
         let mut track = Track::new(1, [point(0.0, 0.0), point(1.0, 1.0)]);
         assert_eq!(track.state, TrackState::Live);
 
-        for _ in 0..2 {
-            track.reject(3);
-        }
-        assert_eq!(track.state, TrackState::Lost(2));
-
-        track.reject(3);
+        track.reject();
         assert_eq!(track.state, TrackState::Dead);
-        // Мёртвый трек не воскресает провалами.
-        track.reject(3);
+        // Повторные провалы состояние не меняют.
+        track.reject();
         assert_eq!(track.state, TrackState::Dead);
     }
 
     #[test]
-    fn successful_measurement_revives_a_lost_track() {
+    fn dead_track_does_not_come_back() {
         let mut track = Track::new(1, [point(0.0, 0.0), point(1.0, 1.0)]);
-        track.reject(5);
-        assert_eq!(track.state, TrackState::Lost(1));
+        track.reject();
 
+        // «Удачное» измерение после потери игнорируется: идентичность точки
+        // не переиспользуется.
         track.accept(
             [point(2.0, 3.0), point(4.0, 5.0)],
             [0.2, 0.3],
             [1.0, 2.0],
         );
-        assert_eq!(track.state, TrackState::Live);
-        assert_eq!(track.current[0], point(2.0, 3.0));
-        assert_eq!(track.predicted[1], point(4.0, 5.0));
-        assert_eq!(track.fb_px, [0.2, 0.3]);
+        assert_eq!(track.state, TrackState::Dead);
+        assert_eq!(track.current[0], point(0.0, 0.0));
     }
 
     #[test]
-    fn rejection_keeps_the_last_successful_prediction() {
+    fn rejection_does_not_move_the_point() {
         let mut track = Track::new(1, [point(0.0, 0.0), point(1.0, 1.0)]);
         track.accept(
             [point(7.0, 8.0), point(9.0, 10.0)],
             [0.0, 0.0],
             [0.0, 0.0],
         );
-        track.reject(5);
+        track.reject();
+        // Координаты остаются последним измерением — выдумывать их нельзя.
+        assert_eq!(track.current[0], point(7.0, 8.0));
         assert_eq!(track.predicted[0], point(7.0, 8.0));
     }
 
