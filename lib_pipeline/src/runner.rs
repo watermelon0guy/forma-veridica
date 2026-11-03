@@ -433,16 +433,14 @@ pub fn run_reconstruction(
 
     // --- Первый кадр ---
     let mut skews: Vec<i64> = Vec::new();
-    let mut first_pts_micros: Option<i64> = None;
-    let first_frames = match next_sample(&mut players, &plan)? {
+    let (first_frames, first_pts_micros) = match next_sample(&mut players, &plan)? {
         SampleOutcome::Sample {
             images,
             skew_micros,
             pts_micros,
         } => {
             skews.push(skew_micros);
-            first_pts_micros = Some(pts_micros);
-            images
+            (images, pts_micros)
         }
         SampleOutcome::Gap { reason } => return Err(format!("Кадр 0 недоступен: {reason}")),
         SampleOutcome::EndOfStream => return Err("Клип пуст: кадра 0 нет".into()),
@@ -454,6 +452,7 @@ pub fn run_reconstruction(
 
     let match_options = MatchOptions {
         band_px: config.params.seed_band_px,
+        ratio: config.params.seed_ratio,
         depth_min_mm: config.params.depth_min_mm,
         depth_max_mm: config.params.depth_max_mm,
     };
@@ -541,9 +540,8 @@ pub fn run_reconstruction(
         .collect();
     info!("Сидов на якоре: {}", tracks.len());
     let mut table = TrackTable::new();
-    let anchor_pts = first_pts_micros.unwrap_or(-1);
     for track in &tracks {
-        table.push(track, 0, Some(anchor_pts));
+        table.push(track, 0, Some(first_pts_micros));
     }
 
     let mut frame_idx: usize = 1;

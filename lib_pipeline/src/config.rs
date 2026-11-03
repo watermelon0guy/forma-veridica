@@ -16,6 +16,10 @@ fn default_seed_band_px() -> f64 {
     3.0
 }
 
+fn default_seed_ratio() -> f32 {
+    0.5625
+}
+
 fn default_anchor_fb_threshold_px() -> f32 {
     1.0
 }
@@ -174,6 +178,9 @@ pub struct ReconstructionParams {
     pub max_pair_skew_ms: f64,
     /// Порог эпиполярной фильтрации при трекинге (LK), px.
     pub epipolar_threshold_px: f64,
+    /// Порог Lowe-ratio для приёмки сида, по КВАДРАТАМ расстояний (0.5625 = 0.75²).
+    #[serde(default = "default_seed_ratio")]
+    pub seed_ratio: f32,
     /// Полуширина полосы для приёмки СИДА при матчинге, px.
     #[serde(default = "default_seed_band_px")]
     pub seed_band_px: f64,
@@ -202,6 +209,7 @@ impl Default for ReconstructionParams {
             max_pair_skew_ms: default_max_pair_skew_ms(),
             epipolar_threshold_px: 15.0,
             seed_band_px: default_seed_band_px(),
+            seed_ratio: default_seed_ratio(),
             anchor_fb_threshold_px: default_anchor_fb_threshold_px(),
             max_lost_samples: default_max_lost_samples(),
             depth_min_mm: 0.0,

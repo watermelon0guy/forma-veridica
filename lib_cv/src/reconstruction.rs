@@ -1,9 +1,6 @@
-use kiddo::SquaredEuclidean;
-use kiddo::immutable::float::kdtree::ImmutableKdTree;
-use log::{debug, info, trace, warn};
+use log::{debug, trace, warn};
 use nalgebra::{DMatrix, Matrix3, Matrix3x4, Point2, Point3, SVD, Vector3};
-use sift::{KeyPoint, Sift};
-use std::num::NonZero;
+use sift::KeyPoint;
 use std::path::Path;
 use vision_calibration::core::{Iso3, PinholeCamera};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
@@ -369,26 +366,14 @@ fn triangulate_points(
 }
 
 /// Размерность SIFT-дескриптора (всегда 128 чисел).
-const SIFT_DIM: usize = 128;
-
 /// Сопоставление: ключевая точка референсной камеры <-> точка другой камеры.
 #[derive(Debug, Clone)]
 pub struct FeatureMatch {
     pub ref_idx: usize, // индекс keypoint в камере 0
     pub cam_idx: usize, // индекс keypoint в целевой камере (i >= 1)
-    pub distance: f32,  // расстояние между дескрипторами
+    pub distance: f32,  // квадрат расстояния между дескрипторами
 }
 
-/// Преобразует срез f32 в массив фиксированной длины для kiddo.
-fn to_fixed_array(v: &[f32]) -> [f32; SIFT_DIM] {
-    let mut arr = [0.0f32; SIFT_DIM];
-    arr.copy_from_slice(&v[..SIFT_DIM]);
-    arr
-}
-
-/// RootSIFT: L1-нормализация + поэлементный sqrt.
-/// Преобразует Евклидово расстояние в расстояние Хеллингера,
-/// что значительно улучшает качество сопоставления на повторяющихся текстурах.
 pub fn root_sift_normalize(descriptors: &mut [Vec<f32>]) {
     for desc in descriptors.iter_mut() {
         let l1: f32 = desc.iter().map(|v| v.abs()).sum();
@@ -399,90 +384,6 @@ pub fn root_sift_normalize(descriptors: &mut [Vec<f32>]) {
             }
         }
     }
-}
-
-/// Детектирует SIFT-признаки на всех камерах и сопоставляет камеру 0 с каждой
-/// из остальных через KNN-поиск (k-d дерево) + Lowe's ratio test + взаимная проверка.
-pub fn match_first_camera_features_to_all(
-    images: &[image::DynamicImage],
-) -> (
-    Vec<Vec<FeatureMatch>>, // matches[other_cam][match_idx]
-    Vec<Vec<KeyPoint>>,     // keypoints[cam]
-    Vec<Vec<Vec<f32>>>,     // descriptors[cam][kp_idx]
-) {
-    let num_cameras = images.len();
-    if num_cameras < 2 {
-        warn!("Нужно минимум 2 изображения для сопоставления");
-        return (vec![], vec![], vec![]);
-    }
-
-    // Максимальное качество: низкий порог контраста, больше октав
-    let sift = Sift::new(
-        1.6,  // sigma
-        6,    // num_octaves — больше для лучшего покрытия масштабов
-        3,    // num_intervals
-        0.5,  // assumed_blur
-        0.01, // contrast_threshold — ниже = больше точек
-        15.0, // edge_threshold — выше = не отбрасываем точки на гранях
-    );
-
-    // 1. SIFT на всех камерах
-    let mut all_keypoints: Vec<Vec<KeyPoint>> = Vec::with_capacity(num_cameras);
-    let mut all_descriptors: Vec<Vec<Vec<f32>>> = Vec::with_capacity(num_cameras);
-
-    for (i, img) in images.iter().enumerate() {
-        let (kp, desc) = sift.detect_and_compute(img);
-        info!("Камера {i}: найдено {} ключевых точек", kp.len());
-        all_keypoints.push(kp);
-        all_descriptors.push(desc);
-    }
-
-    // RootSIFT нормализация
-    for desc in all_descriptors.iter_mut() {
-        root_sift_normalize(desc);
-    }
-
-    // 2. Строим ImmutableKdTree по дескрипторам камеры 0
-    let ref_arrays: Vec<[f32; SIFT_DIM]> = all_descriptors[0]
-        .iter()
-        .map(|d| to_fixed_array(d))
-        .collect();
-    let ref_tree: ImmutableKdTree<f32, usize, SIFT_DIM, 32> =
-        ImmutableKdTree::new_from_slice(&ref_arrays);
-
-    let ratio_threshold: f32 = 0.75;
-
-    // 3. Для каждой камеры i >= 1: прямой matching
-    let mut all_matches: Vec<Vec<FeatureMatch>> = Vec::with_capacity(num_cameras - 1);
-
-    for cam_i in 1..num_cameras {
-        let cam_descriptors = &all_descriptors[cam_i];
-        let mut cam_matches: Vec<FeatureMatch> = Vec::new();
-
-        for (cam_idx, desc) in cam_descriptors.iter().enumerate() {
-            let neighbors = ref_tree
-                .nearest_n::<SquaredEuclidean>(&to_fixed_array(desc), NonZero::new(2).unwrap());
-
-            if neighbors.len() == 2
-                && neighbors[0].distance < ratio_threshold * neighbors[1].distance
-            {
-                cam_matches.push(FeatureMatch {
-                    ref_idx: neighbors[0].item as usize,
-                    cam_idx,
-                    distance: neighbors[0].distance,
-                });
-            }
-        }
-
-        info!(
-            "Камера 0 <-> камера {cam_i}: {} совпадений (из {})",
-            cam_matches.len(),
-            cam_descriptors.len()
-        );
-        all_matches.push(cam_matches);
-    }
-
-    (all_matches, all_keypoints, all_descriptors)
 }
 
 /// Оставляет только сопоставления, где точка видна ВО ВСЕХ камерах.
@@ -732,11 +633,121 @@ fn detect_sift_features(img: &image::DynamicImage) -> (Vec<KeyPoint>, Vec<Vec<f3
     (keypoints, descriptors)
 }
 
+/// Размер ячейки пространственного индекса и шаг вдоль эпиполярной линии.
+const GRID_CELL: f64 = 8.0;
+const GRID_STEP: f64 = 8.0;
+/// Сколько точек камеры 0 вообще просматривать на один запрос.
+const MAX_CANDIDATES_PER_QUERY: usize = 600;
+/// Предел шагов вдоль линии — страховка от вырожденного участка.
+const MAX_STEPS_PER_QUERY: usize = 400;
+
+/// Квадрат евклидова расстояния между дескрипторами (шкала u8; целочисленная
+/// сумма точна в f32: 255²·128 < 2²⁴).
+fn descriptor_sq_distance(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum()
+}
+
+/// Равномерная сетка по точкам камеры 0: вдоль эпиполярной линии идём по
+/// ячейкам, а не по всему пространству дескрипторов.
+struct PointGrid {
+    cell: f64,
+    nx: usize,
+    ny: usize,
+    cells: Vec<Vec<u32>>,
+}
+
+impl PointGrid {
+    fn new(points: &[Point2<f64>], width: f64, height: f64, cell: f64) -> Self {
+        let nx = (width / cell).ceil() as usize + 1;
+        let ny = (height / cell).ceil() as usize + 1;
+        let mut cells = vec![Vec::new(); nx * ny];
+        for (i, p) in points.iter().enumerate() {
+            if let Some(index) = Self::index_of(p, nx, ny, cell) {
+                cells[index].push(i as u32);
+            }
+        }
+        Self {
+            cell,
+            nx,
+            ny,
+            cells,
+        }
+    }
+
+    fn index_of(p: &Point2<f64>, nx: usize, ny: usize, cell: f64) -> Option<usize> {
+        if !p.x.is_finite() || !p.y.is_finite() || p.x < 0.0 || p.y < 0.0 {
+            return None;
+        }
+        let x = (p.x / cell) as usize;
+        let y = (p.y / cell) as usize;
+        if x >= nx || y >= ny {
+            None
+        } else {
+            Some(y * nx + x)
+        }
+    }
+
+    /// Обойти точки в окрестности 3×3: полоса шире ячейки, поэтому соседние
+    /// ячейки тоже нужно смотреть.
+    fn neighbours(&self, p: &Point2<f64>, mut visit: impl FnMut(u32)) {
+        let Some(index) = Self::index_of(p, self.nx, self.ny, self.cell) else {
+            return;
+        };
+        let cx = index % self.nx;
+        let cy = index / self.nx;
+        for dy in -1i64..=1 {
+            for dx in -1i64..=1 {
+                let x = cx as i64 + dx;
+                let y = cy as i64 + dy;
+                if x < 0 || y < 0 || x >= self.nx as i64 || y >= self.ny as i64 {
+                    continue;
+                }
+                for &idx in &self.cells[y as usize * self.nx + x as usize] {
+                    visit(idx);
+                }
+            }
+        }
+    }
+}
+
+/// Диапазон параметра `s` вдоль прямой `origin + s·dir` внутри кадра.
+fn segment_through_rect(
+    origin: &Point2<f64>,
+    dir: &nalgebra::Vector2<f64>,
+    width: f64,
+    height: f64,
+) -> Option<(f64, f64)> {
+    let mut lo = f64::NEG_INFINITY;
+    let mut hi = f64::INFINITY;
+    for (from, d, max) in [(-origin.x, dir.x, width), (-origin.y, dir.y, height)] {
+        if d.abs() < 1e-12 {
+            if from < -max || from > 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let a = from / d;
+        let b = (max + from) / d;
+        lo = lo.max(a.min(b));
+        hi = hi.min(a.max(b));
+    }
+    if lo > hi {
+        None
+    } else {
+        Some((lo, hi))
+    }
+}
+
 /// Параметры воронки матчинга.
 #[derive(Debug, Clone, Copy)]
 pub struct MatchOptions {
     /// Полуширина полосы вокруг эпиполярной линии, px.
     pub band_px: f64,
+    /// Порог Lowe-ratio по КВАДРАТАМ расстояний (0.5625 = 0.75²).
+    pub ratio: f32,
     /// Коридор глубин по оси камеры 0, мм. `0` в обоих полях — выключено.
     pub depth_min_mm: f64,
     pub depth_max_mm: f64,
@@ -746,6 +757,7 @@ impl MatchOptions {
     pub fn new(band_px: f64) -> Self {
         Self {
             band_px,
+            ratio: 0.5625,
             depth_min_mm: 0.0,
             depth_max_mm: 0.0,
         }
@@ -761,9 +773,12 @@ impl MatchOptions {
 /// Инверсии K и позы рига считаются ОДИН раз, а не на каждого кандидата:
 /// в цикле матчинга это миллионы лишних обращений.
 struct DepthCheck {
+    k0: nalgebra::Matrix3<f64>,
     k0_inv: nalgebra::Matrix3<f64>,
     k1_inv: nalgebra::Matrix3<f64>,
     r: nalgebra::Matrix3<f64>,
+    /// Трансляция T_C1_C0: x_cam1 = R·x_cam0 + t.
+    t_c1_c0: nalgebra::Vector3<f64>,
     /// Центр второй камеры в системе первой.
     o1: nalgebra::Vector3<f64>,
 }
@@ -773,7 +788,8 @@ impl DepthCheck {
         if i0 >= export.cameras.len() || i1 >= export.cameras.len() {
             return None;
         }
-        let k0_inv = export.cameras[i0].k.k_matrix().try_inverse()?;
+        let k0 = export.cameras[i0].k.k_matrix();
+        let k0_inv = k0.try_inverse()?;
         let k1_inv = export.cameras[i1].k.k_matrix().try_inverse()?;
         // T_C1_C0: x_cam1 = R · x_cam0 + t
         let t_c1_c0 = &export.cam_se3_rig[i1] * export.cam_se3_rig[i0].inverse();
@@ -781,11 +797,47 @@ impl DepthCheck {
         let t = t_c1_c0.translation.vector;
         let o1 = -(r.transpose() * t);
         Some(Self {
+            k0,
             k0_inv,
+            t_c1_c0: t,
             k1_inv,
             r,
             o1,
         })
+    }
+
+    /// Две проекции в камеру 0, ограничивающие коридор глубин по оси камеры 0.
+    fn depth_endpoints(&self, p1: &Point2<f64>, depth_min: f64, depth_max: f64) -> Option<(Point2<f64>, Point2<f64>)> {
+        let x1 = self.k1_inv * nalgebra::Vector3::new(p1.x, p1.y, 1.0);
+        let ray = self.r.transpose() * x1; // направление луча в системе камеры 0
+        let t = self.r.transpose() * self.t_c1_c0;
+        let mut out = [(0.0f64, 0.0f64); 2];
+        let depths = [depth_min, depth_max];
+        let mut count = 0usize;
+        for depth in depths {
+            if depth <= 0.0 {
+                continue;
+            }
+            // X0(λ) = λ·(Rᵀx1) − Rᵀt, глубина по оси камеры 0: Z(λ) = depth.
+            if ray.z.abs() < 1e-12 {
+                continue;
+            }
+            let lambda = (depth + t.z) / ray.z;
+            let x0 = ray * lambda - t;
+            if x0.z.abs() < 1e-12 {
+                continue;
+            }
+            let projected = self.k0 * (x0 / x0.z);
+            out[count] = (projected.x, projected.y);
+            count += 1;
+        }
+        if count < 2 {
+            return None;
+        }
+        Some((
+            Point2::new(out[0].0, out[0].1),
+            Point2::new(out[1].0, out[1].1),
+        ))
     }
 
     /// Глубина по паре соответствий: середина общего перпендикуляра двух лучей,
@@ -858,19 +910,13 @@ pub fn match_with_epipolar_constraint(
     // 3. Fundamental matrix
     let f = compute_fundamental_matrix(export);
 
-    // 4. K-d tree on camera 0 descriptors
-    let ref_arrays: Vec<[f32; SIFT_DIM]> = all_descriptors[0]
-        .iter()
-        .map(|d| to_fixed_array(d))
-        .collect();
-    let ref_tree: ImmutableKdTree<f32, usize, SIFT_DIM, 32> =
-        ImmutableKdTree::new_from_slice(&ref_arrays);
+    // 4. Пространственный индекс по координатам (см. PointGrid ниже)
 
-    // kd-дерево возвращает КВАДРАТЫ расстояний, поэтому Lowe-ratio 0.75
-    // означает 0.75² = 0.5625. Раньше сравнивали квадраты с 0.75, то есть
-    // фактически 0.866 по расстояниям — тест был мягче задуманного.
-    let knn_k: usize = 64;
-    let ratio_threshold: f32 = 0.5625;
+    // Lowe-ratio считается по КВАДРАТАМ расстояний (так дешевле): 0.75² = 0.5625.
+    let ratio_threshold: f32 = options.ratio;
+
+    let width = images[0].width() as f64;
+    let height = images[0].height() as f64;
 
     let mut all_matches: Vec<Vec<FeatureMatch>> = Vec::with_capacity(num_cameras - 1);
 
@@ -881,97 +927,149 @@ pub fn match_with_epipolar_constraint(
         } else {
             None
         };
+        // Порядок операций: СНАЧАЛА геометрия (полоса + коридор), ПОТОМ дескриптор.
+        // Раньше дескриптор решал первым, и в пул из 64 соседей попадало лишь
+        // 3.3% пар, лежащих у линии: истинная пара отбрасывалась до проверки.
+        let band = epipolar_threshold_px;
+        let wide_band = band * 3.0;
+        let grid = PointGrid::new(&undistorted_kps[0], width, height, GRID_CELL);
+        let mut marks = vec![0u32; undistorted_kps[0].len()];
+        let mut generation = 0u32;
         let mut cam_matches: Vec<FeatureMatch> = Vec::new();
         let mut killed_band = 0usize;
         let mut killed_depth = 0usize;
         let mut killed_ratio = 0usize;
-        let mut killed_singleton = 0usize;
-        let widened_band_px = epipolar_threshold_px * 5.0;
+        let mut empty = 0usize;
 
         for (cam_idx, desc) in cam_descriptors.iter().enumerate() {
-            let neighbors = ref_tree
-                .nearest_n::<SquaredEuclidean>(&to_fixed_array(desc), NonZero::new(knn_k).unwrap());
-
-            // Filter by epipolar distance
+            generation += 1;
             let p1 = undistorted_kps[cam_i][cam_idx];
-            let mut candidates: Vec<(usize, f32)> = Vec::new();
-            for n in &neighbors {
-                let ref_idx = n.item as usize;
-                let p0 = undistorted_kps[0][ref_idx];
-                let d = epipolar_distance(&f, &p0, &p1);
-                if d >= epipolar_threshold_px {
-                    killed_band += 1;
-                    continue;
-                }
+            // Эпиполярная линия в камере 0: Fᵀ·x1.
+            let l = f.transpose() * nalgebra::Vector3::new(p1.x, p1.y, 1.0);
+            let norm = (l[0] * l[0] + l[1] * l[1]).sqrt();
+            if norm < 1e-12 {
+                empty += 1;
+                continue;
+            }
+            let dir = nalgebra::Vector2::new(-l[1] / norm, l[0] / norm);
+            let centre = Point2::new(width * 0.5, height * 0.5);
+            // Точка на линии, ближайшая к центру кадра — начало отсчёта s.
+            let signed = (l[0] * centre.x + l[1] * centre.y + l[2]) / norm;
+            let anchor = Point2::new(
+                centre.x - l[0] / norm * signed,
+                centre.y - l[1] / norm * signed,
+            );
+            let Some((mut s_lo, mut s_hi)) = segment_through_rect(&anchor, &dir, width, height)
+            else {
+                empty += 1;
+                continue;
+            };
+            // Коридор глубин урезает линию до участка, где вообще может быть объект.
+            if options.depth_enabled() {
                 if let Some(check) = &depth_check {
-                    let Some(depth) = check.depth(&p0, &p1) else {
-                        killed_depth += 1;
-                        continue;
-                    };
-                    if (options.depth_min_mm > 0.0 && depth < options.depth_min_mm)
-                        || (options.depth_max_mm > 0.0 && depth > options.depth_max_mm)
-                    {
-                        killed_depth += 1;
-                        continue;
+                    match check.depth_endpoints(&p1, options.depth_min_mm, options.depth_max_mm) {
+                        Some((a, b)) => {
+                            let sa = (a - anchor).dot(&dir);
+                            let sb = (b - anchor).dot(&dir);
+                            s_lo = s_lo.max(sa.min(sb));
+                            s_hi = s_hi.min(sa.max(sb));
+                        }
+                        None => {
+                            killed_depth += 1;
+                            continue;
+                        }
                     }
                 }
-                candidates.push((ref_idx, n.distance));
+            }
+            if s_lo > s_hi {
+                empty += 1;
+                continue;
             }
 
-            candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-            if candidates.len() >= 2 {
-                // Второй ближайший ИЗ ВЫЖИВШИХ в полосе: при порядке
-                // «геометрия → дескриптор» глобальный второй сосед часто лежит
-                // вне полосы, и сравнение с ним отбрасывало верные пары.
-                if candidates[0].1 < ratio_threshold * candidates[1].1 {
-                    cam_matches.push(FeatureMatch {
-                        ref_idx: candidates[0].0,
-                        cam_idx,
-                        distance: candidates[0].1,
-                    });
-                } else {
-                    killed_ratio += 1;
-                }
-            } else if candidates.len() == 1 {
-                // Singleton — при узкой полосе это МАГИСТРАЛЬ (99% принятых пар),
-                // а не край. Второго кандидата ищем в расширенной полосе: если
-                // и там его нет, пара принимается, иначе нужен Lowe-тест.
-                let (ref_idx, distance) = candidates[0];
-                let p0 = undistorted_kps[0][ref_idx];
-                let mut runner_up = f32::INFINITY;
-                for n in &neighbors {
-                    if n.item as usize == ref_idx {
-                        continue;
+            // Два лучших кандидата по дескриптору среди геометрически валидных,
+            // с пометкой «в полосе». Это и есть Lowe-тест в классическом виде:
+            // лучший должен быть в полосе и заметно лучше второго.
+            let mut best: Option<(usize, f32, bool)> = None;
+            let mut second = f32::INFINITY;
+            let mut examined = 0usize;
+            let mut steps = 0usize;
+            let mut s = s_lo;
+            while s <= s_hi && examined < MAX_CANDIDATES_PER_QUERY && steps < MAX_STEPS_PER_QUERY {
+                steps += 1;
+                let probe = Point2::new(anchor.x + dir.x * s, anchor.y + dir.y * s);
+                grid.neighbours(&probe, |idx| {
+                    let idx = idx as usize;
+                    if marks[idx] == generation {
+                        return;
                     }
-                    let q0 = undistorted_kps[0][n.item as usize];
-                    if epipolar_distance(&f, &q0, &p1) < widened_band_px {
-                        runner_up = runner_up.min(n.distance);
+                    marks[idx] = generation;
+                    let q = undistorted_kps[0][idx];
+                    let distance_to_line =
+                        ((l[0] * q.x + l[1] * q.y + l[2]) / norm).abs();
+                    if distance_to_line > wide_band {
+                        killed_band += 1;
+                        return;
                     }
-                }
-                if !(distance < ratio_threshold * runner_up) {
-                    killed_singleton += 1;
-                    continue;
-                }
-                cam_matches.push(FeatureMatch {
-                    ref_idx,
-                    cam_idx,
-                    distance,
+                    if let Some(check) = &depth_check {
+                        match check.depth(&q, &p1) {
+                            Some(depth) => {
+                                let too_near = options.depth_min_mm > 0.0 && depth < options.depth_min_mm;
+                                let too_far =
+                                    options.depth_max_mm > 0.0 && depth > options.depth_max_mm;
+                                if too_near || too_far {
+                                    killed_depth += 1;
+                                    return;
+                                }
+                            }
+                            None => {
+                                killed_depth += 1;
+                                return;
+                            }
+                        }
+                    }
+                    // В счётчик идут только геометрически допустимые кандидаты:
+                    // иначе предел обрезал бы линию раньше, чем закончится она.
+                    examined += 1;
+                    let cost = descriptor_sq_distance(desc, &all_descriptors[0][idx]);
+                    let in_band = distance_to_line <= band;
+                    match best {
+                        Some((_, best_cost, _)) if cost < best_cost => {
+                            second = second.min(best_cost);
+                            best = Some((idx, cost, in_band));
+                        }
+                        _ => {
+                            second = second.min(cost);
+                            if best.is_none() {
+                                best = Some((idx, cost, in_band));
+                            }
+                        }
+                    }
                 });
+                s += GRID_STEP;
+            }
+
+            match best {
+                None => empty += 1,
+                // Лучший кандидат вне полосы — это заведомо не та точка.
+                Some((_, _, false)) => {
+                    killed_band += 1;
+                }
+                Some((ref_idx, distance, true)) => {
+                    if distance < ratio_threshold * second {
+                        cam_matches.push(FeatureMatch {
+                            ref_idx,
+                            cam_idx,
+                            distance,
+                        });
+                    } else {
+                        killed_ratio += 1;
+                    }
+                }
             }
         }
 
-        // Один-к-одному: если на точку камеры 0 претендуют несколько точек
-        // камеры {cam_i}, оставляем лучшую по дескриптору, а не первую по индексу.
-        cam_matches.sort_by(|a, b| {
-            a.ref_idx
-                .cmp(&b.ref_idx)
-                .then(a.distance.partial_cmp(&b.distance).unwrap_or(std::cmp::Ordering::Equal))
-        });
-        cam_matches.dedup_by(|later, earlier| later.ref_idx == earlier.ref_idx);
-
         debug!(
-            "Камера 0 → {cam_i}: {} пар из {} запросов (пар-кандидатов отсечено полосой {killed_band}, коридором {killed_depth}; запросов: ratio {killed_ratio}, singleton без подтверждения {killed_singleton})",
+            "Камера 0 → {cam_i}: {} пар из {} запросов (пусто {empty}, отсечено ratio {killed_ratio}; кандидатов срезано полосой {killed_band}, коридором {killed_depth})",
             cam_matches.len(),
             cam_descriptors.len()
         );
