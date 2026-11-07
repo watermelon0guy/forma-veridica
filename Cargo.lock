@@ -1322,6 +1322,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloud_viewer"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "eframe",
+ "env_logger",
+ "lib_cv",
+ "lib_ui",
+ "log",
+ "nalgebra 0.34.2",
+ "rfd",
+ "vision-calibration",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3513,6 +3528,7 @@ dependencies = [
  "image",
  "lib_cv",
  "log",
+ "nalgebra 0.34.2",
  "serde",
  "serde_yml",
  "vision-calibration",

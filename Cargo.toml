@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "calibration_app",
+    "cloud_viewer",
     # "generate_calibration_pattern",
     "lib_cv",
     "lib_ui",
