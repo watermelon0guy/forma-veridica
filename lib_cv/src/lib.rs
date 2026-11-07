@@ -1,4 +1,5 @@
 pub mod calibration;
+pub mod dic;
 pub mod reconstruction;
 pub mod tracking;
 pub mod utils;
