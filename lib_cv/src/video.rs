@@ -87,6 +87,27 @@ fn rescale_to_micros(ticks: i64, num: i64, den: i64) -> i64 {
     value.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
+/// Уже известный плееру кадр: тот, что на экране, или декодированный про запас.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    Current,
+    Lookahead,
+}
+
+/// Куда встают известные кадры относительно цели: какой из них кандидат «снизу»
+/// (не позже цели) и годится ли запасной как кандидат «сверху».
+///
+/// Запасной кадр всегда позже текущего, поэтому «снизу» он вытесняет текущий, а
+/// «сверху» — нет: тогда текущий остаётся кандидатом, и ближайший выбирается из двух.
+fn place_known(current: Option<i64>, lookahead: Option<i64>, target: i64) -> (Option<Known>, bool) {
+    let current_below = current.filter(|cur| *cur <= target).map(|_| Known::Current);
+    match lookahead {
+        Some(pts) if pts < target => (Some(Known::Lookahead), false),
+        Some(_) => (current_below, true),
+        None => (current_below, false),
+    }
+}
+
 pub struct VideoPlayer {
     input: Input,
     video_stream_index: usize,
@@ -264,8 +285,14 @@ impl VideoPlayer {
     }
 
     pub fn update_frame(&mut self) -> Result<(), VideoError> {
-        let Some((rgb_frame, pts)) = self.decode_next_frame()? else {
-            return Err(VideoError::EndOfStream);
+        // Запасной кадр — это и есть следующий по порядку: декодер уже ушёл за
+        // него, и чтение мимо перескочило бы кадр (N14).
+        let (rgb_frame, pts) = match self.lookahead.take() {
+            Some((pts, frame)) => (frame, Some(pts)),
+            None => match self.decode_next_frame()? {
+                Some(next) => next,
+                None => return Err(VideoError::EndOfStream),
+            },
         };
         let image = rgb_frame_to_dynamic_image(&rgb_frame)?;
         self.set_current(image, pts);
@@ -336,19 +363,22 @@ impl VideoPlayer {
         // `None` вместо кадра означает «текущий кадр»: он тоже участвует в
         // выборе, иначе при дырке во времени отдавался бы более далёкий
         // следующий кадр, а скос пары завышался бы на пол-интервала.
-        let mut below: Option<(i64, Option<VideoFrame>)> = None;
-        let mut above: Option<(i64, Option<VideoFrame>)> = None;
-        if let Some((pts, frame)) = self.lookahead.take() {
-            if pts < target_micros {
-                below = Some((pts, Some(frame)));
-            } else {
-                above = Some((pts, Some(frame)));
-            }
-        } else if let Some(cur) = self.current_pts_micros {
-            if cur < target_micros {
-                below = Some((cur, None));
-            }
-        }
+        //
+        // Запасной кадр текущего не отменяет (N13): если он позже цели, «снизу»
+        // остаётся текущий, и выбор между ними делается по расстоянию.
+        let lookahead_pts = self.lookahead.as_ref().map(|(pts, _)| *pts);
+        let (known_below, lookahead_above) =
+            place_known(self.current_pts_micros, lookahead_pts, target_micros);
+        let mut below: Option<(i64, Option<VideoFrame>)> = match known_below {
+            Some(Known::Current) => self.current_pts_micros.map(|cur| (cur, None)),
+            Some(Known::Lookahead) => self.lookahead.take().map(|(pts, frame)| (pts, Some(frame))),
+            None => None,
+        };
+        let mut above: Option<(i64, Option<VideoFrame>)> = if lookahead_above {
+            self.lookahead.take().map(|(pts, frame)| (pts, Some(frame)))
+        } else {
+            None
+        };
 
         let mut reached_end = false;
         while above.is_none() {
@@ -521,4 +551,32 @@ fn rgb_frame_to_dynamic_image(frame: &VideoFrame) -> Result<DynamicImage, VideoE
         .ok_or("Проблема при создании RgbImage из raw данных")?;
 
     Ok(DynamicImage::ImageRgb8(rgb_image))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Known, place_known};
+
+    /// N13: запасной кадр позже цели не должен вытеснять текущий из выбора.
+    #[test]
+    fn current_frame_stays_a_candidate_next_to_a_later_lookahead() {
+        // Текущий 100, запасной 133, цель 113 — ближайший по-прежнему текущий.
+        assert_eq!(place_known(Some(100), Some(133), 113), (Some(Known::Current), true));
+        // Цель ровно на текущем кадре: он «снизу» с нулевым расстоянием.
+        assert_eq!(place_known(Some(100), Some(133), 100), (Some(Known::Current), true));
+    }
+
+    #[test]
+    fn lookahead_before_the_target_replaces_the_current_frame() {
+        // Запасной ближе к цели, чем текущий, и тоже до неё.
+        assert_eq!(place_known(Some(100), Some(133), 150), (Some(Known::Lookahead), false));
+    }
+
+    #[test]
+    fn without_lookahead_only_the_current_frame_is_known() {
+        assert_eq!(place_known(Some(100), None, 150), (Some(Known::Current), false));
+        // После сика текущего кадра нет, а кадр позже цели кандидатом «снизу» не бывает.
+        assert_eq!(place_known(None, None, 150), (None, false));
+        assert_eq!(place_known(Some(200), None, 150), (None, false));
+    }
 }
