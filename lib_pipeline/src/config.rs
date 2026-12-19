@@ -5,6 +5,7 @@ use calib_targets::{
     printable::{CharucoTargetSpec, ChessboardTargetSpec},
 };
 use lib_cv::calibration::{CalibrationTarget, DatasetParams, DetectionParams, SolverParams};
+use lib_cv::dic::IcgnParams;
 use serde::{Deserialize, Serialize};
 
 
@@ -238,6 +239,15 @@ impl Default for ReconstructionConfig {
     }
 }
 
+/// Трекер, которым ведут сиды между сэмплами.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerKind {
+    #[default]
+    Lk,
+    Icgn,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReconstructionParams {
@@ -262,6 +272,10 @@ pub struct ReconstructionParams {
     pub lk_max_iterations: usize,
     pub lk_pyramid_levels: usize,
     pub min_confidence: f32,
+    /// Какой трекер использовать: LK или IC-GN.
+    pub tracker: TrackerKind,
+    /// Параметры трекера IC-GN.
+    pub icgn: IcgnParams,
 }
 
 impl Default for ReconstructionParams {
@@ -280,6 +294,8 @@ impl Default for ReconstructionParams {
             lk_max_iterations: 30,
             lk_pyramid_levels: 3,
             min_confidence: 0.05,
+            tracker: TrackerKind::Lk,
+            icgn: IcgnParams::default(),
         }
     }
 }
@@ -367,6 +383,31 @@ impl ReconstructionConfig {
             return Err("min_confidence должен быть в диапазоне [0, 1]".to_owned());
         }
 
+        // Параметры IC-GN проверяются всегда: дефолты валидны, а
+        // переключение трекера не должно скрывать ошибку в его секции.
+        let icgn = &self.params.icgn;
+        if !(3..=64).contains(&icgn.window_radius) {
+            return Err("window_radius должен быть в диапазоне [3, 64]".to_owned());
+        }
+        if !(0..=64).contains(&icgn.search_radius) {
+            return Err("search_radius должен быть в диапазоне [0, 64]".to_owned());
+        }
+        if !icgn.z_fail.is_finite() || icgn.z_fail <= 0.0 || icgn.z_fail >= 1.0 {
+            return Err("z_fail должен быть в интервале (0, 1)".to_owned());
+        }
+        if !icgn.z_update.is_finite() || icgn.z_update < icgn.z_fail || icgn.z_update > 1.0 {
+            return Err("z_update должен быть не меньше z_fail и не больше 1".to_owned());
+        }
+        if icgn.max_iterations == 0 {
+            return Err("max_iterations должен быть больше нуля".to_owned());
+        }
+        if !icgn.min_peak_margin.is_finite()
+            || icgn.min_peak_margin < 0.0
+            || icgn.min_peak_margin >= 1.0
+        {
+            return Err("min_peak_margin должен быть в интервале [0, 1)".to_owned());
+        }
+
         for (index, camera) in self.cameras.iter().enumerate() {
             if camera.video_path.as_os_str().is_empty() {
                 return Err(format!("Не указан путь для камеры {index}"));
@@ -395,8 +436,9 @@ impl ReconstructionConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::CalibrationConfig;
+    use super::{CalibrationConfig, ReconstructionConfig, TrackerKind};
     use lib_cv::calibration::CalibrationTarget;
+    use lib_cv::dic::IcgnMode;
     use std::path::PathBuf;
 
     fn load_from_yaml(name: &str, yaml: &str) -> Result<CalibrationConfig, Box<dyn std::error::Error>> {
@@ -545,6 +587,109 @@ frame_step: 5
         assert!(
             err.to_string().contains("refine_window_px"),
             "ожидалась ошибка N17, получено: {err}"
+        );
+    }
+
+    fn load_reconstruction_from_yaml(
+        name: &str,
+        yaml: &str,
+    ) -> Result<ReconstructionConfig, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "forma_veridica_reconstruction_config_test_{}_{}",
+            std::process::id(),
+            name
+        ));
+        std::fs::create_dir_all(&dir).expect("временный каталог");
+        let path: PathBuf = dir.join("config.yaml");
+        std::fs::write(&path, yaml).expect("запись YAML");
+        let result = ReconstructionConfig::load_yaml(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    fn reconstruction_config_yaml(params: &str) -> String {
+        format!(
+            r#"cameras:
+  - video_path: /tmp/cam1.avi
+    start_time_in_seconds: 0.0
+  - video_path: /tmp/cam2.avi
+    start_time_in_seconds: 0.0
+calibration_path: /tmp/calibration.yaml
+output_dir: /tmp/out
+params:
+{params}"#
+        )
+    }
+
+    #[test]
+    fn reconstruction_tracker_defaults_to_lk_without_field() {
+        let config = load_reconstruction_from_yaml(
+            "tracker_default",
+            &reconstruction_config_yaml("  epipolar_threshold_px: 15.0\n"),
+        )
+        .expect("старый конфиг без tracker должен загружаться");
+        assert_eq!(config.params.tracker, TrackerKind::Lk);
+        let icgn = config.params.icgn;
+        assert_eq!(icgn.mode, IcgnMode::Reference);
+        assert_eq!(icgn.window_radius, 12);
+        assert_eq!(icgn.search_radius, 12);
+        assert_eq!(icgn.z_fail, 0.8);
+        assert_eq!(icgn.z_update, 0.95);
+        assert_eq!(icgn.max_iterations, 30);
+        assert_eq!(icgn.min_peak_margin, 0.05);
+    }
+
+    #[test]
+    fn reconstruction_loads_icgn_tracker_with_custom_params() {
+        let yaml = reconstruction_config_yaml(
+            "  tracker: icgn\n\
+             \x20 icgn:\n\
+             \x20   mode: chain\n\
+             \x20   window_radius: 16\n\
+             \x20   search_radius: 9\n\
+             \x20   z_fail: 0.7\n\
+             \x20   z_update: 0.9\n\
+             \x20   max_iterations: 40\n\
+             \x20   min_peak_margin: 0.1\n",
+        );
+        let config = load_reconstruction_from_yaml("tracker_icgn", &yaml)
+            .expect("конфиг с IC-GN должен загружаться");
+        assert_eq!(config.params.tracker, TrackerKind::Icgn);
+        let icgn = config.params.icgn;
+        assert_eq!(icgn.mode, IcgnMode::Chain);
+        assert_eq!(icgn.window_radius, 16);
+        assert_eq!(icgn.search_radius, 9);
+        assert_eq!(icgn.z_fail, 0.7);
+        assert_eq!(icgn.z_update, 0.9);
+        assert_eq!(icgn.max_iterations, 40);
+        assert_eq!(icgn.min_peak_margin, 0.1);
+    }
+
+    #[test]
+    fn reconstruction_rejects_invalid_icgn_params() {
+        let bad_update = reconstruction_config_yaml(
+            "  tracker: icgn\n\
+             \x20 icgn:\n\
+             \x20   z_fail: 0.9\n\
+             \x20   z_update: 0.8\n",
+        );
+        let err = load_reconstruction_from_yaml("icgn_bad_update", &bad_update)
+            .expect_err("z_update < z_fail должен отклоняться");
+        assert!(
+            err.to_string().contains("z_update"),
+            "ожидалась ошибка z_update, получено: {err}"
+        );
+
+        let bad_window = reconstruction_config_yaml(
+            "  tracker: icgn\n\
+             \x20 icgn:\n\
+             \x20   window_radius: 2\n",
+        );
+        let err = load_reconstruction_from_yaml("icgn_bad_window", &bad_window)
+            .expect_err("window_radius < 3 должен отклоняться");
+        assert!(
+            err.to_string().contains("window_radius"),
+            "ожидалась ошибка window_radius, получено: {err}"
         );
     }
 }

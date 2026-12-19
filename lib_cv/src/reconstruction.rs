@@ -1,6 +1,7 @@
 use log::{debug, trace, warn};
 use nalgebra::{DMatrix, Matrix3, Matrix3x4, Point2, Point3, SVD, Vector3};
 use sift::KeyPoint;
+use std::collections::HashMap;
 use std::path::Path;
 use vision_calibration::core::{CameraParams, DistortionParams, Iso3};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
@@ -536,42 +537,58 @@ pub fn filter_point_cloud_by_confidence(cloud: &mut PointCloud, threshold: f32) 
 
 /// Сохраняет облако точек в формате PLY (Point Cloud Library).
 pub fn save_point_cloud(cloud: &PointCloud, path: &Path) -> std::io::Result<()> {
+    save_point_cloud_with_pts(cloud, path, None)
+}
+
+/// Сохраняет облако точек в ASCII PLY с метаданными кадра (`sample`, `pts_micros`)
+/// и `property uint track_id` (если у точек проставлены идентификаторы треков).
+pub fn save_point_cloud_with_pts(
+    cloud: &PointCloud,
+    path: &Path,
+    pts_micros: Option<i64>,
+) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::File::create(path)?;
+    let file = std::fs::File::create(path)?;
+    let mut out = std::io::BufWriter::new(file);
 
     let has_color = cloud.points.iter().any(|p| p.color.is_some());
+    let has_track_id = cloud.points.iter().any(|p| p.track_id.is_some());
 
-    writeln!(file, "ply")?;
-    writeln!(file, "format ascii 1.0")?;
-    writeln!(file, "element vertex {}", cloud.points.len())?;
-    writeln!(file, "property float x")?;
-    writeln!(file, "property float y")?;
-    writeln!(file, "property float z")?;
-    if has_color {
-        writeln!(file, "property uchar red")?;
-        writeln!(file, "property uchar green")?;
-        writeln!(file, "property uchar blue")?;
+    writeln!(out, "ply")?;
+    writeln!(out, "format ascii 1.0")?;
+    writeln!(out, "comment sample {}", cloud.timestamp)?;
+    if let Some(pts) = pts_micros {
+        writeln!(out, "comment pts_micros {pts}")?;
     }
-    writeln!(file, "property float confidence")?;
-    writeln!(file, "end_header")?;
+    writeln!(out, "element vertex {}", cloud.points.len())?;
+    writeln!(out, "property float x")?;
+    writeln!(out, "property float y")?;
+    writeln!(out, "property float z")?;
+    if has_color {
+        writeln!(out, "property uchar red")?;
+        writeln!(out, "property uchar green")?;
+        writeln!(out, "property uchar blue")?;
+    }
+    writeln!(out, "property float confidence")?;
+    if has_track_id {
+        writeln!(out, "property uint track_id")?;
+    }
+    writeln!(out, "end_header")?;
 
     for point in &cloud.points {
+        write!(out, "{} {} {}", point.p.x, point.p.y, point.p.z)?;
         if has_color {
             let (r, g, b) = point.color.unwrap_or((128, 128, 128));
-            writeln!(
-                file,
-                "{} {} {} {} {} {} {}",
-                point.p.x, point.p.y, point.p.z, r, g, b, point.confidence
-            )?;
-        } else {
-            writeln!(
-                file,
-                "{} {} {} {}",
-                point.p.x, point.p.y, point.p.z, point.confidence
-            )?;
+            write!(out, " {r} {g} {b}")?;
         }
+        write!(out, " {}", point.confidence)?;
+        if has_track_id {
+            write!(out, " {}", point.track_id.unwrap_or(0))?;
+        }
+        writeln!(out)?;
     }
 
+    out.flush()?;
     Ok(())
 }
 
@@ -908,6 +925,68 @@ impl DepthCheck {
     }
 }
 
+const SEED_DEDUP_RADIUS_PX: f32 = 0.5;
+
+/// Убирает дубликаты сидов с близкими пиксельными координатами (в пределах
+/// `min_dist_px` в любой из двух камер). SIFT на одном ключевом угле часто
+/// выдаёт несколько дескрипторов с разными ориентациями; оставляем пару с
+/// лучшим дескрипторным расстоянием.
+fn dedup_matches_by_position(
+    mut matches: Vec<FeatureMatch>,
+    kp0: &[KeyPoint],
+    kp1: &[KeyPoint],
+    min_dist_px: f32,
+) -> Vec<FeatureMatch> {
+    if matches.len() <= 1 || min_dist_px <= 0.0 {
+        return matches;
+    }
+    matches.sort_by(|a, b| {
+        a.distance
+            .total_cmp(&b.distance)
+            .then(a.ref_idx.cmp(&b.ref_idx))
+            .then(a.cam_idx.cmp(&b.cam_idx))
+    });
+
+    let cell = min_dist_px.max(1.0);
+    let min_sq = min_dist_px * min_dist_px;
+    let mut grid0: HashMap<(i32, i32), Vec<(f32, f32)>> = HashMap::new();
+    let mut grid1: HashMap<(i32, i32), Vec<(f32, f32)>> = HashMap::new();
+
+    let has_neighbor = |grid: &HashMap<(i32, i32), Vec<(f32, f32)>>, x: f32, y: f32| -> bool {
+        let cx = (x / cell).floor() as i32;
+        let cy = (y / cell).floor() as i32;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(pts) = grid.get(&(cx + dx, cy + dy)) {
+                    for &(px, py) in pts {
+                        let ddx = x - px;
+                        let ddy = y - py;
+                        if ddx * ddx + ddy * ddy <= min_sq {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let mut kept = Vec::with_capacity(matches.len());
+    for m in matches {
+        let p0 = &kp0[m.ref_idx];
+        let p1 = &kp1[m.cam_idx];
+        if has_neighbor(&grid0, p0.x, p0.y) || has_neighbor(&grid1, p1.x, p1.y) {
+            continue;
+        }
+        let c0 = ((p0.x / cell).floor() as i32, (p0.y / cell).floor() as i32);
+        let c1 = ((p1.x / cell).floor() as i32, (p1.y / cell).floor() as i32);
+        grid0.entry(c0).or_default().push((p0.x, p0.y));
+        grid1.entry(c1).or_default().push((p1.x, p1.y));
+        kept.push(m);
+    }
+    kept
+}
+
 pub fn match_with_epipolar_constraint(
     images: &[image::DynamicImage],
     export: &RigExtrinsicsExport,
@@ -1121,9 +1200,17 @@ pub fn match_with_epipolar_constraint(
             )
         });
         cam_matches.dedup_by(|later, earlier| later.ref_idx == earlier.ref_idx);
+        let before_pos_dedup = cam_matches.len();
+        let cam_matches = dedup_matches_by_position(
+            cam_matches,
+            &all_keypoints[0],
+            &all_keypoints[cam_i],
+            SEED_DEDUP_RADIUS_PX,
+        );
+        let dup_pos = before_pos_dedup - cam_matches.len();
 
         debug!(
-            "Камера 0 → {cam_i}: {} пар из {} запросов; запросы: пусто {q_empty}, ratio {q_ratio}, без второго кандидата (singleton) {q_only_single}, обрезано лимитом {q_truncated}; кандидаты: вне широкой полосы {cand_band}, вне коридора {cand_depth}",
+            "Камера 0 → {cam_i}: {} пар из {} запросов (убрано дублей по позиции: {dup_pos}); запросы: пусто {q_empty}, ratio {q_ratio}, без второго кандидата (singleton) {q_only_single}, обрезано лимитом {q_truncated}; кандидаты: вне широкой полосы {cand_band}, вне коридора {cand_depth}",
             cam_matches.len(),
             cam_descriptors.len()
         );
@@ -1287,5 +1374,70 @@ per_cam_reproj_errors: [0.0, 0.0]
             "невязка {0}",
             residuals[1]
         );
+    }
+
+    #[test]
+    fn dedup_matches_by_position_keeps_best_descriptor_and_drops_duplicates() {
+        let kp = |x: f32, y: f32| KeyPoint {
+            x,
+            y,
+            size: 1.0,
+            angle: 0.0,
+            response: 1.0,
+            octave: 0,
+            layer: 0,
+        };
+        // Два SIFT-ключа в одной точке (разные ориентации), близкий ключ (0.3 px)
+        // и отдельная точка далеко.
+        let kp0 = vec![
+            kp(100.0, 200.0),
+            kp(100.0, 200.0),
+            kp(100.3, 200.0),
+            kp(150.0, 200.0),
+            kp(200.0, 200.0),
+        ];
+        let kp1 = vec![
+            kp(300.0, 400.0),
+            kp(300.0, 400.0),
+            kp(300.2, 400.1),
+            kp(300.1, 400.0), // коллизия только в камере 1
+            kp(350.0, 400.0),
+        ];
+        let matches = vec![
+            FeatureMatch { ref_idx: 0, cam_idx: 0, distance: 0.40 },
+            FeatureMatch { ref_idx: 1, cam_idx: 1, distance: 0.15 }, // лучший в этой точке
+            FeatureMatch { ref_idx: 2, cam_idx: 2, distance: 0.25 }, // 0.3 px в обеих камерах
+            FeatureMatch { ref_idx: 3, cam_idx: 3, distance: 0.30 }, // 0.1 px в камере 1
+            FeatureMatch { ref_idx: 4, cam_idx: 4, distance: 0.50 }, // отдельная точка
+        ];
+
+        let kept = dedup_matches_by_position(matches, &kp0, &kp1, 0.5);
+        assert_eq!(kept.len(), 2);
+        assert_eq!((kept[0].ref_idx, kept[0].cam_idx), (1, 1));
+        assert_eq!((kept[1].ref_idx, kept[1].cam_idx), (4, 4));
+    }
+
+    #[test]
+    fn save_point_cloud_writes_track_id_and_pts_comments() {
+        let dir = std::env::temp_dir().join(format!("fv_ply_track_id_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("frame_0007.ply");
+
+        let mut pt = PointContainer::new(Point3::new(1.5, -2.5, 145.0), 0.9);
+        pt.color = Some((10, 20, 30));
+        pt.track_id = Some(42);
+        let cloud = PointCloud {
+            points: vec![pt],
+            timestamp: 7,
+        };
+        save_point_cloud_with_pts(&cloud, &path, Some(1_234_567)).expect("save ply");
+
+        let text = std::fs::read_to_string(&path).expect("read ply");
+        assert!(text.contains("comment sample 7\n"));
+        assert!(text.contains("comment pts_micros 1234567\n"));
+        assert!(text.contains("property uint track_id\n"));
+        assert!(text.lines().last() == Some("1.5 -2.5 145 10 20 30 0.9 42"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

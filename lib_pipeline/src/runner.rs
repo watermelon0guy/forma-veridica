@@ -1,11 +1,12 @@
 use lib_cv::calibration::{
     calibrate_camera, calibrate_multiple_with_inrinsics, record_calibration_sample,
 };
+use lib_cv::dic::{DicImage, IcgnLosses, IcgnTracker};
 use lib_cv::reconstruction::{
     MatchOptions, PointCloud, add_color_to_point_cloud, compute_epipolar_residuals,
     filter_matches_by_epipolar_with_residuals, filter_point_cloud_by_confidence,
     gather_points_2d_from_matches, match_with_epipolar_constraint, min_visible_match_set,
-    save_point_cloud, triangulate_points_multiple, undistort_points,
+    save_point_cloud_with_pts, triangulate_points_multiple, undistort_points,
 };
 use lib_cv::tracking::{Track, TrackLosses, TrackTableWriter, build_pyramids, track_from_anchor};
 use lib_cv::video::{Advance, VideoError, VideoPlayer};
@@ -16,10 +17,10 @@ use std::path::Path;
 use vision_calibration::core::{CorrespondenceView, NoMeta, RigView};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
-use crate::config::{CalibrationConfig, ReconstructionConfig};
+use crate::config::{CalibrationConfig, ReconstructionConfig, TrackerKind};
 use crate::summary::{
-    LossSummary, PerSampleSummary, Quantiles, ReconstructionSummary, StepLosses,
-    build_track_lifetimes,
+    IcgnLossSummary, IcgnStepLosses, LossSummary, PerSampleSummary, Quantiles,
+    ReconstructionSummary, StepLosses, build_track_lifetimes,
 };
 
 /// План выборки: ось времени строится по **фактическим** кадрам опорной камеры.
@@ -103,6 +104,20 @@ enum SampleOutcome {
         reason: String,
     },
     EndOfStream,
+}
+
+/// Состояние выбранного в конфиге трекера.
+enum TrackerState {
+    Lk {
+        anchor_pyramids: Vec<Vec<image::GrayImage>>,
+        total_losses: TrackLosses,
+    },
+    Icgn {
+        tracker: IcgnTracker,
+        prev_dic: Vec<DicImage>,
+        last_zncc: Vec<[f32; 2]>,
+        total_losses: IcgnLosses,
+    },
 }
 
 /// Цель для камеры `cam`: тот же момент содержимого, что у опорной, но в её
@@ -543,19 +558,15 @@ pub fn run_reconstruction(
     }
 
     // N18: таблица треков пишется потоково, чтобы пережить сбой на любом шаге.
-    let mut table_writer = TrackTableWriter::create(&config.output_dir.join("tracks.csv"))
-        .map_err(|e| format!("Не удалось создать таблицу треков: {e}"))?;
+    let mut table_writer = match config.params.tracker {
+        TrackerKind::Lk => TrackTableWriter::create(&config.output_dir.join("tracks.csv")),
+        TrackerKind::Icgn => TrackTableWriter::create_icgn(&config.output_dir.join("tracks.csv")),
+    }
+    .map_err(|e| format!("Не удалось создать таблицу треков: {e}"))?;
     let mut table_rows = 0usize;
 
     // --- Якорь треков: кадр 0 ---
-    // Трекинг идёт от якоря с предсказанием, а не цепочкой «кадр→кадр»:
-    // ошибка не копится, а идентичность точки сохраняется.
-    let anchor_gray: Vec<image::GrayImage> = first_frames.iter().map(|f| f.to_luma8()).collect();
-    // Шаблон трекинга — ПРЕДЫДУЩИЙ сэмпл, а не кадр 0: между соседними сэмплами
-    // изменение мало, и LK его переживает. Якорь на кадре 0 требовал бы
-    // сравнения с шаблоном пятисекундной давности, а поворот диска меняет
-    // внешний вид патчей — точки гибли не от смещения, а от смены текстуры.
-    let mut anchor_pyramids = build_pyramids(&anchor_gray, config.params.lk_pyramid_levels);
+    let first_gray: Vec<image::GrayImage> = first_frames.iter().map(|f| f.to_luma8()).collect();
     let mut tracks: Vec<Track> = points_2d_raw[0]
         .iter()
         .zip(points_2d_raw[1].iter())
@@ -564,28 +575,66 @@ pub fn run_reconstruction(
         .collect();
     info!("Сидов на якоре: {}", tracks.len());
 
-    // Строки сэмпла 0 — до записи PLY: таблица важнее производного облака (N18).
+    // Шаблон LK — ПРЕДЫДУЩИЙ сэмпл, а не кадр 0: между соседними сэмплами
+    // изменение мало, и LK его переживает. Якорь на кадре 0 требовал бы
+    // сравнения с шаблоном пятисекундной давности, а поворот диска меняет
+    // внешний вид патчей — точки гибли не от смещения, а от смены текстуры.
+    let mut tracker = match config.params.tracker {
+        TrackerKind::Lk => TrackerState::Lk {
+            anchor_pyramids: build_pyramids(&first_gray, config.params.lk_pyramid_levels),
+            total_losses: TrackLosses::default(),
+        },
+        TrackerKind::Icgn => {
+            let prev_dic: Vec<DicImage> = first_gray.iter().map(DicImage::from_gray).collect();
+            let seeds: Vec<[Point2<f64>; 2]> = tracks.iter().map(|t| t.anchor).collect();
+            let tracker = IcgnTracker::new(&prev_dic, &seeds, config.params.icgn.window_radius);
+            info!(
+                "IC-GN: сидов {}, окно {}x{}, поиск {}",
+                seeds.len(),
+                2 * config.params.icgn.window_radius + 1,
+                2 * config.params.icgn.window_radius + 1,
+                config.params.icgn.search_radius,
+            );
+            TrackerState::Icgn {
+                tracker,
+                prev_dic,
+                last_zncc: vec![[1.0, 1.0]; tracks.len()],
+                total_losses: IcgnLosses::default(),
+            }
+        }
+    };
+
+    // Счётчики жизни стартовых треков и связь PLY-вершин с треками.
+    let mut track_live_samples: Vec<u64> = vec![1; tracks.len()];
+    let mut track_last_pts: Vec<Option<i64>> = vec![Some(first_pts_micros); tracks.len()];
+    let ply0_by_track: HashMap<u64, (Point3<f64>, f32)> = cloud
+        .points
+        .iter()
+        .filter_map(|pt| pt.track_id.map(|id| (id as u64, (pt.p, pt.confidence))))
+        .collect();
+    let mut prev_ply_3d: HashMap<u64, Point3<f64>> = ply0_by_track
+        .iter()
+        .map(|(&id, &(p, _))| (id, p))
+        .collect();
+
+    // Строки сэмпла 0 — до записи PLY: таблица важнее производного облака (N18),
+    // при этом 3D-координаты уже готовы после триангуляции и фильтров.
     for track in &tracks {
-        table_writer
-            .write_row(track, 0, Some(first_pts_micros))
-            .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?;
+        let pt3 = ply0_by_track.get(&track.id).copied();
+        match config.params.tracker {
+            TrackerKind::Lk => table_writer
+                .write_row(track, 0, Some(first_pts_micros), pt3)
+                .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?,
+            TrackerKind::Icgn => table_writer
+                .write_icgn_row(track, 0, Some(first_pts_micros), pt3, [1.0, 1.0])
+                .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?,
+        }
         table_rows += 1;
     }
     table_writer
         .flush()
         .map_err(|e| format!("Не удалось сбросить таблицу треков на диск: {e}"))?;
 
-    // Счётчики жизни стартовых треков и связь PLY-вершин с треками.
-    let mut track_live_samples: Vec<u64> = vec![1; tracks.len()];
-    let mut track_last_pts: Vec<Option<i64>> = vec![Some(first_pts_micros); tracks.len()];
-    let mut prev_ply_3d: HashMap<u64, Point3<f64>> = cloud
-        .points
-        .iter()
-        .filter_map(|pt| pt.track_id.map(|id| (id as u64, pt.p)))
-        .collect();
-
-    // Копилка причин отказа LK: без неё «трек пропал» — это факт без причины.
-    let mut total_losses = TrackLosses::default();
     let mut per_sample: Vec<PerSampleSummary> = Vec::new();
     let mut all_raw_epipolar: Vec<f32> = residuals0.iter().map(|&v| v as f32).collect();
     let mut all_step_dx: Vec<f32> = Vec::new();
@@ -612,13 +661,15 @@ pub fn run_reconstruction(
         step_dx_median_mm: None,
         step_dx_p90_mm: None,
         losses: None,
+        icgn_losses: None,
     });
 
-    save_point_cloud(
+    save_point_cloud_with_pts(
         &cloud,
         &config
             .output_dir
             .join(format!("frame_{current_frame:04}.ply")),
+        Some(first_pts_micros),
     )
     .map_err(|e| e.to_string())?;
 
@@ -657,43 +708,91 @@ pub fn run_reconstruction(
         };
 
         let curr_gray: Vec<image::GrayImage> = curr_frames.iter().map(|f| f.to_luma8()).collect();
-        let curr_pyramids = build_pyramids(&curr_gray, config.params.lk_pyramid_levels);
+        let (step_lk_losses, step_icgn_losses, step_losses_text) = match &mut tracker {
+            TrackerState::Lk {
+                anchor_pyramids,
+                total_losses,
+            } => {
+                let curr_pyramids = build_pyramids(&curr_gray, config.params.lk_pyramid_levels);
 
-        // Мёртвые треки не участвуют: их LK — чистая трата времени.
-        let active: Vec<usize> = tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| !t.state.is_dead())
-            .map(|(i, _)| i)
-            .collect();
-        let anchor_points: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-            .map(|cam| active.iter().map(|&i| tracks[i].current[cam]).collect())
-            .collect();
-        let predicted: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-            .map(|cam| active.iter().map(|&i| tracks[i].predicted[cam]).collect())
-            .collect();
+                // Мёртвые треки не участвуют: их LK — чистая трата времени.
+                let active: Vec<usize> = tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| !t.state.is_dead())
+                    .map(|(i, _)| i)
+                    .collect();
+                let anchor_points: Vec<Vec<Point2<f64>>> = (0..num_cameras)
+                    .map(|cam| active.iter().map(|&i| tracks[i].current[cam]).collect())
+                    .collect();
+                let predicted: Vec<Vec<Point2<f64>>> = (0..num_cameras)
+                    .map(|cam| active.iter().map(|&i| tracks[i].predicted[cam]).collect())
+                    .collect();
 
-        let (outcomes, losses) = track_from_anchor(
-            &anchor_pyramids,
-            &curr_pyramids,
-            &anchor_points,
-            &predicted,
-            config.params.lk_window,
-            config.params.lk_max_iterations,
-            config.params.anchor_fb_threshold_px,
-            config.params.anchor_lk_error_max,
-        );
-        total_losses.merge(&losses);
+                let (outcomes, losses) = track_from_anchor(
+                    anchor_pyramids.as_slice(),
+                    &curr_pyramids,
+                    &anchor_points,
+                    &predicted,
+                    config.params.lk_window,
+                    config.params.lk_max_iterations,
+                    config.params.anchor_fb_threshold_px,
+                    config.params.anchor_lk_error_max,
+                );
+                total_losses.merge(&losses);
 
-        for (k, &i) in active.iter().enumerate() {
-            let outcome = &outcomes[k];
-            let track = &mut tracks[i];
-            if outcome.ok {
-                track.accept(outcome.pos, outcome.fb_px, outcome.error);
-            } else {
-                track.reject();
+                for (k, &i) in active.iter().enumerate() {
+                    let outcome = &outcomes[k];
+                    let track = &mut tracks[i];
+                    if outcome.ok {
+                        track.accept(outcome.pos, outcome.fb_px, outcome.error);
+                    } else {
+                        track.reject();
+                    }
+                }
+
+                // Следующий шаг идёт уже от этого кадра.
+                *anchor_pyramids = curr_pyramids;
+
+                (
+                    Some(StepLosses::from_track_losses(&losses)),
+                    None,
+                    losses.summary(),
+                )
             }
-        }
+            TrackerState::Icgn {
+                tracker,
+                prev_dic,
+                last_zncc,
+                total_losses,
+            } => {
+                let curr_dic: Vec<DicImage> = curr_gray.iter().map(DicImage::from_gray).collect();
+                let (outcomes, losses) =
+                    tracker.step(frame_idx, prev_dic.as_slice(), &curr_dic, &config.params.icgn);
+                total_losses.merge(&losses);
+
+                for (i, outcome) in outcomes.iter().enumerate() {
+                    let Some(outcome) = outcome else {
+                        continue;
+                    };
+                    let track = &mut tracks[i];
+                    if outcome.ok {
+                        track.accept(outcome.pos, [0.0; 2], [0.0; 2]);
+                        last_zncc[i] = outcome.zncc;
+                    } else {
+                        track.reject();
+                    }
+                }
+
+                *prev_dic = curr_dic;
+
+                (
+                    None,
+                    Some(IcgnStepLosses::from_losses(&losses)),
+                    losses.summary(),
+                )
+            }
+        };
 
         // Длина жизни в сэмплах и последний живой PTS — для метрик §0.
         for (idx, track) in tracks.iter().enumerate() {
@@ -703,25 +802,15 @@ pub fn run_reconstruction(
             }
         }
 
-        // Следующий шаг идёт уже от этого кадра.
-        anchor_pyramids = curr_pyramids;
-
         // Облако строится из живых треков: тождество точки важнее их числа.
-        let live: Vec<&Track> = tracks.iter().filter(|t| t.state.is_live()).collect();
-        // N18: строки живых треков пишем и сбрасываем на диск ДО триангуляции
-        // и save_point_cloud — сбой ниже не должен терять таблицу.
-        for track in &live {
-            table_writer
-                .write_row(track, frame_idx as u64, Some(pts_micros))
-                .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?;
-            table_rows += 1;
-        }
-        table_writer
-            .flush()
-            .map_err(|e| format!("Не удалось сбросить таблицу треков на диск: {e}"))?;
+        let live: Vec<(usize, &Track)> = tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.state.is_live())
+            .collect();
 
         let raw: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-            .map(|cam| live.iter().map(|t| t.current[cam]).collect())
+            .map(|cam| live.iter().map(|&(_, t)| t.current[cam]).collect())
             .collect();
         let undistorted: Vec<Vec<Point2<f64>>> = (0..num_cameras)
             .map(|cam| undistort_points(&raw[cam], &calibration_data.cameras[cam]))
@@ -751,7 +840,7 @@ pub fn run_reconstruction(
         let mut point_idx = 0usize;
         for (&keep_idx, &ok) in keep.iter().zip(binary_mask.iter()) {
             if ok {
-                let track_id = live[keep_idx].id;
+                let track_id = live[keep_idx].1.id;
                 points_3d[point_idx].track_id = Some(track_id as usize);
                 point_idx += 1;
             }
@@ -775,21 +864,11 @@ pub fn run_reconstruction(
             });
         }
 
-        save_point_cloud(
-            &cloud,
-            &config
-                .output_dir
-                .join(format!("frame_{frame_idx:04}.ply")),
-        )
-        .map_err(|e| e.to_string())?;
-
-        if cloud.points.is_empty() {
-            empty_frames += 1;
-        }
-
-        // §0: |ΔX| по вершинам, попавшим в PLY на обоих соседних сэмплах.
+        // §0: карта валидных 3D-вершин текущего облака для таблицы треков и |ΔX|.
+        let mut curr_ply_by_track: HashMap<u64, (Point3<f64>, f32)> =
+            HashMap::with_capacity(cloud.points.len());
         let mut step_dx: Vec<f64> = Vec::new();
-        let mut curr_ply_3d: HashMap<u64, Point3<f64>> = HashMap::new();
+        let mut curr_ply_3d: HashMap<u64, Point3<f64>> = HashMap::with_capacity(cloud.points.len());
         for pt in &cloud.points {
             let Some(track_id) = pt.track_id else {
                 continue;
@@ -799,8 +878,46 @@ pub fn run_reconstruction(
                 step_dx.push((pt.p - prev).norm());
             }
             curr_ply_3d.insert(track_id, pt.p);
+            curr_ply_by_track.insert(track_id, (pt.p, pt.confidence));
         }
         prev_ply_3d = curr_ply_3d;
+
+        // N18: строки живых треков (вместе с 3D-координатами и confidence)
+        // пишем и сбрасываем на диск ДО записи PLY.
+        for &(idx, track) in &live {
+            let pt3 = curr_ply_by_track.get(&track.id).copied();
+            match &tracker {
+                TrackerState::Lk { .. } => table_writer
+                    .write_row(track, frame_idx as u64, Some(pts_micros), pt3)
+                    .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?,
+                TrackerState::Icgn { last_zncc, .. } => table_writer
+                    .write_icgn_row(
+                        track,
+                        frame_idx as u64,
+                        Some(pts_micros),
+                        pt3,
+                        last_zncc[idx],
+                    )
+                    .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?,
+            }
+            table_rows += 1;
+        }
+        table_writer
+            .flush()
+            .map_err(|e| format!("Не удалось сбросить таблицу треков на диск: {e}"))?;
+
+        save_point_cloud_with_pts(
+            &cloud,
+            &config
+                .output_dir
+                .join(format!("frame_{frame_idx:04}.ply")),
+            Some(pts_micros),
+        )
+        .map_err(|e| e.to_string())?;
+
+        if cloud.points.is_empty() {
+            empty_frames += 1;
+        }
 
         all_raw_epipolar.extend(raw_residuals.iter().map(|&v| v as f32));
         all_step_dx.extend(step_dx.iter().map(|&v| v as f32));
@@ -824,7 +941,8 @@ pub fn run_reconstruction(
             raw_epipolar_p95_px: raw_q.as_ref().map(|q| q.p95),
             step_dx_median_mm: dx_q.as_ref().map(|q| q.median),
             step_dx_p90_mm: dx_q.as_ref().map(|q| q.p90),
-            losses: Some(StepLosses::from_track_losses(&losses)),
+            losses: step_lk_losses,
+            icgn_losses: step_icgn_losses,
         });
         last_pts_micros = Some(pts_micros);
 
@@ -832,7 +950,7 @@ pub fn run_reconstruction(
             "сэмпл {frame_idx}: живых {}, мёртвых {}; {}",
             tracks.iter().filter(|t| t.state.is_live()).count(),
             tracks.iter().filter(|t| t.state.is_dead()).count(),
-            losses.summary(),
+            step_losses_text,
         );
         frame_idx += 1;
 
@@ -864,8 +982,23 @@ pub fn run_reconstruction(
         Some(first_pts_micros),
         &track_last_pts,
     );
+    let tracker_name = match config.params.tracker {
+        TrackerKind::Lk => "lk",
+        TrackerKind::Icgn => "icgn",
+    };
+    let (losses_total, icgn_losses_total) = match &tracker {
+        TrackerState::Lk { total_losses, .. } => (
+            Some(LossSummary::from_track_losses(total_losses, num_cameras)),
+            None,
+        ),
+        TrackerState::Icgn { total_losses, .. } => (
+            None,
+            Some(IcgnLossSummary::from_losses(total_losses, num_cameras)),
+        ),
+    };
     let summary = ReconstructionSummary {
         schema_version: 1,
+        tracker: tracker_name.to_owned(),
         samples_processed: frame_idx as u64,
         samples_skipped_gap: skipped_gap as u64,
         empty_clouds: empty_frames as u64,
@@ -878,7 +1011,8 @@ pub fn run_reconstruction(
         ply_to_live_ratio: Quantiles::from_f32(&all_ply_to_live_ratio),
         step_displacement_mm: Quantiles::from_f32(&all_step_dx),
         raw_epipolar_px: Quantiles::from_f32(&all_raw_epipolar),
-        losses_total: LossSummary::from_track_losses(&total_losses, num_cameras),
+        losses_total,
+        icgn_losses_total,
         per_sample,
     };
     summary
@@ -902,7 +1036,14 @@ pub fn run_reconstruction(
         summary_path.display(),
     );
 
-    info!("Причины потерь треков: {}", total_losses.summary());
+    match &tracker {
+        TrackerState::Lk { total_losses, .. } => {
+            info!("Причины потерь треков: {}", total_losses.summary());
+        }
+        TrackerState::Icgn { total_losses, .. } => {
+            info!("Причины потерь IC-GN: {}", total_losses.summary());
+        }
+    }
     info!(
         "Треки: всего {}, живых {}, мёртвых {}; строк в таблице {}",
         tracks.len(),

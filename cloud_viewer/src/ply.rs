@@ -189,4 +189,29 @@ mod tests {
         assert_eq!(frame_number(Path::new("/a/frame_0042.ply")), Some(42));
         assert_eq!(frame_number(Path::new("/a/cloud.ply")), None);
     }
+
+    #[test]
+    fn reads_cloud_with_track_id_and_comments() {
+        let text = "\
+ply
+format ascii 1.0
+comment sample 7
+comment pts_micros 1234567
+element vertex 1
+property float x
+property float y
+property float z
+property uchar red
+property uchar green
+property uchar blue
+property float confidence
+property uint track_id
+end_header
+1.5 -2.5 145.0 10 20 30 0.9 42
+";
+        let frame = parse_ascii_ply(text).expect("PLY с track_id должен читаться");
+        assert_eq!(frame.points, vec![[1.5, -2.5, 145.0]]);
+        assert_eq!(frame.colors, vec![[10, 20, 30]]);
+        assert_eq!(frame.confidence, vec![0.9]);
+    }
 }

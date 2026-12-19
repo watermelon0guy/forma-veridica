@@ -15,7 +15,7 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-use nalgebra::Point2;
+use nalgebra::{Point2, Point3};
 use optical_flow_lk::{TrackParams, TrackStatus, build_pyramid, calc_optical_flow_ex};
 
 /// Состояние трека. Провал измерения — сразу `Dead`: потерянная точка потеряна,
@@ -352,13 +352,27 @@ pub struct TrackTable {
     rows: Vec<String>,
 }
 
-/// Форматирование одной строки `tracks.csv`. Одна функция на оба писателя,
+fn write_point3d_csv(row: &mut String, point_3d: Option<(Point3<f64>, f32)>) {
+    match point_3d {
+        Some((p, conf)) => {
+            let _ = write!(row, "{:.4},{:.4},{:.4},{:.4}", p.x, p.y, p.z, conf);
+        }
+        None => row.push_str(",,,"),
+    }
+}
+
+/// Форматирование одной строки `tracks.csv` (LK). Одна функция на оба писателя,
 /// чтобы потоковый и буферный варианты не разъехались по формату.
-fn format_track_row(track: &Track, sample: u64, pts_micros: Option<i64>) -> String {
-    let mut row = String::with_capacity(160);
-    let _ = writeln!(
+fn format_track_row(
+    track: &Track,
+    sample: u64,
+    pts_micros: Option<i64>,
+    point_3d: Option<(Point3<f64>, f32)>,
+) -> String {
+    let mut row = String::with_capacity(200);
+    let _ = write!(
         row,
-        "{},{},{},{:.3},{:.3},{:.3},{:.3},{:?},{:.3},{:.3},{:.3},{:.3}",
+        "{},{},{},{:.3},{:.3},{:.3},{:.3},{:?},",
         track.id,
         sample,
         pts_micros.unwrap_or(-1),
@@ -367,6 +381,11 @@ fn format_track_row(track: &Track, sample: u64, pts_micros: Option<i64>) -> Stri
         track.current[1].x,
         track.current[1].y,
         track.state,
+    );
+    write_point3d_csv(&mut row, point_3d);
+    let _ = writeln!(
+        row,
+        ",{:.3},{:.3},{:.3},{:.3}",
         track.fb_px[0],
         track.fb_px[1],
         track.lk_error[0],
@@ -393,15 +412,53 @@ impl TrackTableWriter {
         Ok(Self { writer })
     }
 
+    /// Создать таблицу треков IC-GN: те же колонки идентификатора, сэмпла и
+    /// координат, вместо fb/остатка LK — ZNCC по камерам.
+    pub fn create_icgn(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        writer.write_all(ICGN_HEADER.as_bytes())?;
+        writer.flush()?;
+        Ok(Self { writer })
+    }
+
     /// Записать строку измерения трека.
     pub fn write_row(
         &mut self,
         track: &Track,
         sample: u64,
         pts_micros: Option<i64>,
+        point_3d: Option<(Point3<f64>, f32)>,
     ) -> std::io::Result<()> {
         self.writer
-            .write_all(format_track_row(track, sample, pts_micros).as_bytes())
+            .write_all(format_track_row(track, sample, pts_micros, point_3d).as_bytes())
+    }
+
+    /// Записать строку измерения трека IC-GN.
+    pub fn write_icgn_row(
+        &mut self,
+        track: &Track,
+        sample: u64,
+        pts_micros: Option<i64>,
+        point_3d: Option<(Point3<f64>, f32)>,
+        zncc: [f32; 2],
+    ) -> std::io::Result<()> {
+        let mut row = String::with_capacity(180);
+        let _ = write!(
+            row,
+            "{},{},{},{:.3},{:.3},{:.3},{:.3},{:?},",
+            track.id,
+            sample,
+            pts_micros.unwrap_or(-1),
+            track.current[0].x,
+            track.current[0].y,
+            track.current[1].x,
+            track.current[1].y,
+            track.state,
+        );
+        write_point3d_csv(&mut row, point_3d);
+        let _ = writeln!(row, ",{:.4},{:.4}", zncc[0], zncc[1]);
+        self.writer.write_all(row.as_bytes())
     }
 
     /// Сбросить буфер на диск.
@@ -409,6 +466,9 @@ impl TrackTableWriter {
         self.writer.flush()
     }
 }
+
+const ICGN_HEADER: &str =
+    "track_id,sample,pts_micros,u0,v0,u1,v1,state,x_mm,y_mm,z_mm,confidence,zncc0,zncc1\n";
 
 impl Default for TrackTable {
     fn default() -> Self {
@@ -424,11 +484,22 @@ impl TrackTable {
     }
 
     pub fn push(&mut self, track: &Track, sample: u64, pts_micros: Option<i64>) {
-        self.rows.push(format_track_row(track, sample, pts_micros));
+        self.rows.push(format_track_row(track, sample, pts_micros, None));
+    }
+
+    pub fn push_with_3d(
+        &mut self,
+        track: &Track,
+        sample: u64,
+        pts_micros: Option<i64>,
+        point_3d: Option<(Point3<f64>, f32)>,
+    ) {
+        self.rows
+            .push(format_track_row(track, sample, pts_micros, point_3d));
     }
 
     pub fn header() -> &'static str {
-        "track_id,sample,pts_micros,u0,v0,u1,v1,state,fb0,fb1,lk_err0,lk_err1\n"
+        "track_id,sample,pts_micros,u0,v0,u1,v1,state,x_mm,y_mm,z_mm,confidence,fb0,fb1,lk_err0,lk_err1\n"
     }
 
     pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -573,26 +644,33 @@ mod tests {
         let mut dead = Track::new(8, [point(50.0, 60.0), point(70.0, 80.0)]);
         dead.reject();
 
-        let rows: [(&Track, u64, Option<i64>); 3] = [
-            (&live, 0, Some(1_000)),
-            (&dead, 0, Some(1_000)),
-            (&live, 1, Some(2_000)),
+        let p3 = Point3::new(1.25, -2.5, 145.75);
+        let rows: [(&Track, u64, Option<i64>, Option<(Point3<f64>, f32)>); 3] = [
+            (&live, 0, Some(1_000), Some((p3, 0.95))),
+            (&dead, 0, Some(1_000), None),
+            (&live, 1, Some(2_000), Some((p3, 0.91))),
         ];
         let mut table = TrackTable::new();
         let mut writer = TrackTableWriter::create(&stream_path).expect("create writer");
-        for (track, sample, pts_micros) in rows {
-            table.push(track, sample, pts_micros);
+        for (track, sample, pts_micros, pt3) in rows {
+            table.push_with_3d(track, sample, pts_micros, pt3);
             writer
-                .write_row(track, sample, pts_micros)
+                .write_row(track, sample, pts_micros, pt3)
                 .expect("write row");
         }
         writer.flush().expect("flush");
 
         // N18: строки сэмплов 0 и 1 уже на диске, хотя писатель ещё жив.
         let streamed = std::fs::read_to_string(&stream_path).expect("read stream");
-        assert!(streamed.contains("7,0,1000,"));
+        assert!(streamed.contains(
+            "7,0,1000,10.500,20.500,30.500,40.500,Live,1.2500,-2.5000,145.7500,0.9500,"
+        ));
         assert!(streamed.contains("7,1,2000,"));
-        assert!(streamed.contains("8,0,1000,"));
+        assert!(streamed.contains("8,0,1000,50.000,60.000,70.000,80.000,Dead,,,,,"));
+        let expected_cols = TrackTable::header().trim_end().split(',').count();
+        for line in streamed.lines() {
+            assert_eq!(line.split(',').count(), expected_cols, "строка: {line}");
+        }
 
         table.write_to(&table_path).expect("write table");
         let in_memory = std::fs::read_to_string(&table_path).expect("read table");
@@ -600,6 +678,58 @@ mod tests {
         assert!(streamed.starts_with(TrackTable::header()));
 
         drop(writer);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn icgn_table_writes_fourteen_columns_with_optional_3d() {
+        let dir = std::env::temp_dir().join(format!(
+            "fv_icgn_track_writer_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("tracks.csv");
+
+        let mut track = Track::new(7, [point(10.0, 20.0), point(30.0, 40.0)]);
+        track.accept(
+            [point(10.5, 20.25), point(30.5, 40.75)],
+            [0.0; 2],
+            [0.0; 2],
+        );
+        let mut writer = TrackTableWriter::create_icgn(&path).expect("create writer");
+        writer
+            .write_icgn_row(
+                &track,
+                2,
+                Some(2_000_000),
+                Some((Point3::new(1.5, -2.0, 150.25), 0.925)),
+                [0.98, 0.97],
+            )
+            .expect("write row with 3d");
+        writer
+            .write_icgn_row(&track, 3, Some(2_200_000), None, [0.96, 0.95])
+            .expect("write row without 3d");
+        writer.flush().expect("flush");
+        drop(writer);
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "заголовок и две строки");
+        assert_eq!(
+            lines[0],
+            "track_id,sample,pts_micros,u0,v0,u1,v1,state,x_mm,y_mm,z_mm,confidence,zncc0,zncc1"
+        );
+        assert_eq!(
+            lines[1],
+            "7,2,2000000,10.500,20.250,30.500,40.750,Live,1.5000,-2.0000,150.2500,0.9250,0.9800,0.9700"
+        );
+        assert_eq!(
+            lines[2],
+            "7,3,2200000,10.500,20.250,30.500,40.750,Live,,,,,0.9600,0.9500"
+        );
+        for line in &lines {
+            assert_eq!(line.split(',').count(), 14, "строка: {line}");
+        }
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

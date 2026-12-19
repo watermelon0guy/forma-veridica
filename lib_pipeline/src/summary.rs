@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use lib_cv::dic::IcgnLosses;
 use lib_cv::tracking::TrackLosses;
 use serde::{Deserialize, Serialize};
 
@@ -181,6 +182,83 @@ impl StepLosses {
     }
 }
 
+/// Причины потерь треков IC-GN за весь прогон.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IcgnLossSummary {
+    pub measurements: usize,
+    pub no_subset: usize,
+    pub out_of_bounds: usize,
+    pub flat: usize,
+    pub no_convergence: usize,
+    pub low_correlation: usize,
+    pub ambiguous_peak: usize,
+    pub partial_cameras: usize,
+    pub reference_updates: usize,
+    /// Только камеры, по которым были измерения.
+    pub by_camera: Vec<CameraLossSummary>,
+}
+
+impl IcgnLossSummary {
+    pub fn from_losses(losses: &IcgnLosses, num_cameras: usize) -> Self {
+        let by_camera = losses
+            .by_camera
+            .iter()
+            .enumerate()
+            .take(num_cameras)
+            .filter_map(|(camera, &(measurements, failed))| {
+                (measurements > 0).then_some(CameraLossSummary {
+                    camera,
+                    measurements,
+                    failed,
+                })
+            })
+            .collect();
+        Self {
+            measurements: losses.measurements,
+            no_subset: losses.no_subset,
+            out_of_bounds: losses.out_of_bounds,
+            flat: losses.flat,
+            no_convergence: losses.no_convergence,
+            low_correlation: losses.low_correlation,
+            ambiguous_peak: losses.ambiguous_peak,
+            partial_cameras: losses.partial_cameras,
+            reference_updates: losses.reference_updates,
+            by_camera,
+        }
+    }
+}
+
+/// Пер-шаговые счётчики IC-GN без покамерной разбивки: сводка на 10 000+
+/// сэмплов должна оставаться компактной и ниже лимита `serde_yml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IcgnStepLosses {
+    pub measurements: usize,
+    pub no_subset: usize,
+    pub out_of_bounds: usize,
+    pub flat: usize,
+    pub no_convergence: usize,
+    pub low_correlation: usize,
+    pub ambiguous_peak: usize,
+    pub partial_cameras: usize,
+    pub reference_updates: usize,
+}
+
+impl IcgnStepLosses {
+    pub fn from_losses(losses: &IcgnLosses) -> Self {
+        Self {
+            measurements: losses.measurements,
+            no_subset: losses.no_subset,
+            out_of_bounds: losses.out_of_bounds,
+            flat: losses.flat,
+            no_convergence: losses.no_convergence,
+            low_correlation: losses.low_correlation,
+            ambiguous_peak: losses.ambiguous_peak,
+            partial_cameras: losses.partial_cameras,
+            reference_updates: losses.reference_updates,
+        }
+    }
+}
+
 /// Метрики одного обработанного сэмпла.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerSampleSummary {
@@ -193,14 +271,20 @@ pub struct PerSampleSummary {
     pub raw_epipolar_p95_px: Option<f64>,
     pub step_dx_median_mm: Option<f64>,
     pub step_dx_p90_mm: Option<f64>,
-    /// `None` на сэмпле 0: LK там ещё не запускался.
+    /// `None` на сэмпле 0 и в прогонах IC-GN: LK там не запускался.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub losses: Option<StepLosses>,
+    /// `None` на сэмпле 0 и в прогонах LK: IC-GN там не запускался.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icgn_losses: Option<IcgnStepLosses>,
 }
 
 /// Сводка прогона реконструкции (`summary.yaml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconstructionSummary {
     pub schema_version: u32,
+    /// Использованный трекер: `lk` или `icgn`.
+    pub tracker: String,
     pub samples_processed: u64,
     pub samples_skipped_gap: u64,
     pub empty_clouds: u64,
@@ -219,7 +303,10 @@ pub struct ReconstructionSummary {
     pub step_displacement_mm: Option<Quantiles>,
     /// Сырая эпиполярная невязка до гейта по живым трекам, px.
     pub raw_epipolar_px: Option<Quantiles>,
-    pub losses_total: LossSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub losses_total: Option<LossSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icgn_losses_total: Option<IcgnLossSummary>,
     pub per_sample: Vec<PerSampleSummary>,
 }
 
@@ -375,6 +462,7 @@ mod tests {
         let quantiles = Quantiles::from_f64(&[1.0, 2.0, 3.0]);
         let summary = ReconstructionSummary {
             schema_version: 1,
+            tracker: "lk".to_owned(),
             samples_processed: 3,
             samples_skipped_gap: 1,
             empty_clouds: 1,
@@ -387,7 +475,8 @@ mod tests {
             ply_to_live_ratio: Quantiles::from_f64(&[0.8, 1.5]),
             step_displacement_mm: Quantiles::from_f64(&[0.1, 0.2]),
             raw_epipolar_px: Quantiles::from_f64(&[0.0, 25.0]),
-            losses_total: LossSummary::from_track_losses(&losses, 2),
+            losses_total: Some(LossSummary::from_track_losses(&losses, 2)),
+            icgn_losses_total: None,
             per_sample: vec![
                 PerSampleSummary {
                     sample: 0,
@@ -400,6 +489,7 @@ mod tests {
                     step_dx_median_mm: None,
                     step_dx_p90_mm: None,
                     losses: None,
+                    icgn_losses: None,
                 },
                 PerSampleSummary {
                     sample: 1,
@@ -412,6 +502,7 @@ mod tests {
                     step_dx_median_mm: Some(0.1),
                     step_dx_p90_mm: Some(0.2),
                     losses: Some(StepLosses::from_track_losses(&losses)),
+                    icgn_losses: None,
                 },
             ],
         };
@@ -426,6 +517,7 @@ mod tests {
         let loaded = ReconstructionSummary::load_yaml(&path).expect("load");
 
         assert_eq!(loaded.schema_version, 1);
+        assert_eq!(loaded.tracker, "lk");
         assert_eq!(loaded.samples_processed, 3);
         assert_eq!(loaded.samples_skipped_gap, 1);
         assert_eq!(loaded.empty_clouds, 1);
@@ -438,20 +530,128 @@ mod tests {
         assert_eq!(loaded.ply_to_live_ratio.as_ref().unwrap().count, 2);
         assert_close(loaded.step_displacement_mm.as_ref().unwrap().p90, 0.19);
         assert_eq!(loaded.raw_epipolar_px.as_ref().unwrap().max, 25.0);
-        assert_eq!(loaded.losses_total.measurements, 10);
-        assert_eq!(loaded.losses_total.forward_lost, 1);
-        assert_eq!(loaded.losses_total.by_camera.len(), 2);
-        assert_eq!(loaded.losses_total.by_camera[0].camera, 0);
-        assert_eq!(loaded.losses_total.by_camera[0].failed, 2);
-        assert_eq!(loaded.losses_total.by_camera[1].measurements, 4);
-        assert_eq!(loaded.losses_total.fb_hist, [1, 2, 3, 4, 0, 0, 0]);
-        assert_eq!(loaded.losses_total.error_hist, [0, 0, 1, 2, 3, 4, 0]);
+        let losses_total = loaded.losses_total.as_ref().expect("losses_total");
+        assert_eq!(losses_total.measurements, 10);
+        assert_eq!(losses_total.forward_lost, 1);
+        assert_eq!(losses_total.by_camera.len(), 2);
+        assert_eq!(losses_total.by_camera[0].camera, 0);
+        assert_eq!(losses_total.by_camera[0].failed, 2);
+        assert_eq!(losses_total.by_camera[1].measurements, 4);
+        assert_eq!(losses_total.fb_hist, [1, 2, 3, 4, 0, 0, 0]);
+        assert_eq!(losses_total.error_hist, [0, 0, 1, 2, 3, 4, 0]);
+        assert!(loaded.icgn_losses_total.is_none());
         assert_eq!(loaded.per_sample.len(), 2);
         assert!(loaded.per_sample[0].losses.is_none());
+        assert!(loaded.per_sample[0].icgn_losses.is_none());
         assert_eq!(loaded.per_sample[1].sample, 1);
         let step = loaded.per_sample[1].losses.as_ref().unwrap();
         assert_eq!(step.measurements, 10);
         assert_eq!(step.partial_cameras, 1);
+        assert!(loaded.per_sample[1].icgn_losses.is_none());
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn icgn_summary_yaml_roundtrip() {
+        let losses = IcgnLosses {
+            measurements: 20,
+            no_subset: 1,
+            out_of_bounds: 2,
+            flat: 3,
+            no_convergence: 4,
+            low_correlation: 5,
+            ambiguous_peak: 6,
+            partial_cameras: 1,
+            reference_updates: 7,
+            by_camera: [(12, 9), (8, 5), (0, 0), (0, 0)],
+        };
+        let summary = ReconstructionSummary {
+            schema_version: 1,
+            tracker: "icgn".to_owned(),
+            samples_processed: 2,
+            samples_skipped_gap: 0,
+            empty_clouds: 0,
+            duration_sec: Some(0.25),
+            initial_seeds: 4,
+            final_live_tracks: 2,
+            track_length_samples: Quantiles::from_f64(&[1.0, 2.0]),
+            track_length_sec: Quantiles::from_f64(&[0.0, 0.25]),
+            ply_points_per_sample: Quantiles::from_f32(&[4.0, 2.0]),
+            ply_to_live_ratio: Quantiles::from_f64(&[1.0]),
+            step_displacement_mm: Quantiles::from_f64(&[0.1]),
+            raw_epipolar_px: Quantiles::from_f64(&[0.5]),
+            losses_total: None,
+            icgn_losses_total: Some(IcgnLossSummary::from_losses(&losses, 2)),
+            per_sample: vec![
+                PerSampleSummary {
+                    sample: 0,
+                    pts_micros: Some(0),
+                    live_tracks: 4,
+                    ply_points: 4,
+                    ply_to_live_ratio: 1.0,
+                    raw_epipolar_median_px: Some(0.5),
+                    raw_epipolar_p95_px: Some(1.0),
+                    step_dx_median_mm: None,
+                    step_dx_p90_mm: None,
+                    losses: None,
+                    icgn_losses: None,
+                },
+                PerSampleSummary {
+                    sample: 1,
+                    pts_micros: Some(16_667),
+                    live_tracks: 2,
+                    ply_points: 2,
+                    ply_to_live_ratio: 1.0,
+                    raw_epipolar_median_px: Some(0.4),
+                    raw_epipolar_p95_px: Some(0.8),
+                    step_dx_median_mm: Some(0.1),
+                    step_dx_p90_mm: Some(0.1),
+                    losses: None,
+                    icgn_losses: Some(IcgnStepLosses::from_losses(&losses)),
+                },
+            ],
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "fv_icgn_summary_roundtrip_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("summary.yaml");
+        summary.save_to_yaml(&path).expect("save");
+        let loaded = ReconstructionSummary::load_yaml(&path).expect("load");
+
+        assert_eq!(loaded.tracker, "icgn");
+        assert!(loaded.losses_total.is_none());
+        let total = loaded
+            .icgn_losses_total
+            .as_ref()
+            .expect("icgn_losses_total");
+        assert_eq!(total.measurements, 20);
+        assert_eq!(total.no_subset, 1);
+        assert_eq!(total.out_of_bounds, 2);
+        assert_eq!(total.flat, 3);
+        assert_eq!(total.no_convergence, 4);
+        assert_eq!(total.low_correlation, 5);
+        assert_eq!(total.ambiguous_peak, 6);
+        assert_eq!(total.partial_cameras, 1);
+        assert_eq!(total.reference_updates, 7);
+        assert_eq!(total.by_camera.len(), 2);
+        assert_eq!(total.by_camera[0].camera, 0);
+        assert_eq!(total.by_camera[0].measurements, 12);
+        assert_eq!(total.by_camera[0].failed, 9);
+        assert_eq!(total.by_camera[1].measurements, 8);
+        assert!(loaded.per_sample[0].losses.is_none());
+        assert!(loaded.per_sample[0].icgn_losses.is_none());
+        let step = loaded.per_sample[1]
+            .icgn_losses
+            .as_ref()
+            .expect("icgn_losses шага");
+        assert_eq!(step.measurements, 20);
+        assert_eq!(step.low_correlation, 5);
+        assert_eq!(step.reference_updates, 7);
+        assert!(loaded.per_sample[1].losses.is_none());
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
