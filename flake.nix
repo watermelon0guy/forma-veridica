@@ -8,42 +8,60 @@
   outputs =
     { self, nixpkgs }:
     let
-      system = "x86_64-linux";
-      pkgs = nixpkgs.legacyPackages.${system};
-
-      # Runtime-библиотеки для GUI-приложений (eframe / wgpu / winit) на Wayland и XWayland.
-      guiRuntimeLibs = with pkgs; [
-        wayland
-        libxkbcommon
-        libGL
-        vulkan-loader
-        libx11
-        libxcursor
-        libxi
-        libxrandr
-        fontconfig
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
       ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      devShells.${system}.default = pkgs.mkShell {
-        nativeBuildInputs = with pkgs; [
-          pkg-config
-          llvmPackages.clang
-          ffmpeg
-        ];
+      devShells = forAllSystems (
+        pkgs:
+        let
+          # Runtime-библиотеки для GUI-приложений (eframe / wgpu / winit) на Wayland и XWayland.
+          guiRuntimeLibs = with pkgs; [
+            wayland
+            libxkbcommon
+            libGL
+            vulkan-loader
+            libx11
+            libxcursor
+            libxi
+            libxrandr
+            fontconfig
+          ];
+        in
+        {
+          default = pkgs.mkShell {
+            nativeBuildInputs = with pkgs; [
+              rustc
+              cargo
+              clippy
+              rustfmt
+              rust-analyzer
+              pkg-config
+              llvmPackages.clang
+              ffmpeg
+            ];
 
-        buildInputs =
-          (with pkgs; [
-            ffmpeg.dev
-            llvmPackages.libclang
-          ])
-          ++ guiRuntimeLibs;
+            buildInputs =
+              (with pkgs; [
+                ffmpeg.dev
+                llvmPackages.libclang
+              ])
+              ++ guiRuntimeLibs;
 
-        LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
 
-        shellHook = ''
-          export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath guiRuntimeLibs}:/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        '';
-      };
+            shellHook = ''
+              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath guiRuntimeLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              if [ -d /run/opengl-driver/lib ]; then
+                export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/run/opengl-driver/lib"
+              fi
+            '';
+          };
+        }
+      );
     };
 }
