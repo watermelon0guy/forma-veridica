@@ -215,6 +215,7 @@ pub fn triangulate_points_multiple(
     if points_2d.len() != camera_params.cameras.len() {
         return Err("Количество списков точек должно совпадать с количеством камер".into());
     }
+    crate::calibration::validate_pinhole_export(camera_params)?;
 
     let num_points = points_2d[0].len();
     if !points_2d.iter().all(|pts| pts.len() == num_points) {
@@ -277,8 +278,13 @@ pub fn triangulate_points_multiple(
         .map(|iso| iso.inverse().translation.vector)
         .collect();
 
-    let (points_3d, binary_mask) =
-        triangulate_points(points_2d, &projections, &centers, MIN_PARALLAX_ANGLE_DEG);
+    let (points_3d, binary_mask) = triangulate_points(
+        points_2d,
+        &projections,
+        camera_params,
+        &centers,
+        MIN_PARALLAX_ANGLE_DEG,
+    );
 
     // Статистика по confidence
     let num_bad = points_3d.iter().filter(|p| p.confidence < 0.25).count();
@@ -323,9 +329,126 @@ fn has_min_parallax(point: &Point3<f64>, centers: &[Vector3<f64>], min_angle_deg
     true
 }
 
+/// Суммарная квадратичная ошибка репроекции в пикселях (и проверка cheirality).
+fn reprojection_cost_sq(
+    x: &Vector3<f64>,
+    projections: &[Matrix3x4<f64>],
+    obs: &[Point2<f64>],
+) -> Option<f64> {
+    let mut cost = 0.0;
+    for (p, o) in projections.iter().zip(obs.iter()) {
+        let qx = p[(0, 0)] * x.x + p[(0, 1)] * x.y + p[(0, 2)] * x.z + p[(0, 3)];
+        let qy = p[(1, 0)] * x.x + p[(1, 1)] * x.y + p[(1, 2)] * x.z + p[(1, 3)];
+        let qz = p[(2, 0)] * x.x + p[(2, 1)] * x.y + p[(2, 2)] * x.z + p[(2, 3)];
+        if !qz.is_finite() || qz <= 1e-12 {
+            return None;
+        }
+        let du = qx / qz - o.x;
+        let dv = qy / qz - o.y;
+        cost += du * du + dv * dv;
+    }
+    cost.is_finite().then_some(cost)
+}
+
+/// Нелинейное уточнение 3D-точки методом Левенберга–Марквардта (13.4):
+/// минимизирует геометрическую ошибку репроекции Σ ||π(P_i X) - u_i||² в пикселях,
+/// сохраняя cheirality на каждом принятом шаге.
+fn refine_triangulated_point(
+    x_init: Vector3<f64>,
+    projections: &[Matrix3x4<f64>],
+    obs: &[Point2<f64>],
+    world_scale: f64,
+) -> Vector3<f64> {
+    let Some(mut cost) = reprojection_cost_sq(&x_init, projections, obs) else {
+        return x_init;
+    };
+    let mut x = x_init;
+    let mut lambda = 1e-6_f64;
+    let step_tol = 1e-10 * world_scale.max(1.0);
+
+    for _ in 0..8 {
+        let mut h = Matrix3::<f64>::zeros();
+        let mut g = Vector3::<f64>::zeros();
+
+        for (p, o) in projections.iter().zip(obs.iter()) {
+            let qx = p[(0, 0)] * x.x + p[(0, 1)] * x.y + p[(0, 2)] * x.z + p[(0, 3)];
+            let qy = p[(1, 0)] * x.x + p[(1, 1)] * x.y + p[(1, 2)] * x.z + p[(1, 3)];
+            let qz = p[(2, 0)] * x.x + p[(2, 1)] * x.y + p[(2, 2)] * x.z + p[(2, 3)];
+            if qz <= 1e-12 {
+                return x;
+            }
+            let inv_z = 1.0 / qz;
+            let inv_z2 = inv_z * inv_z;
+            let du = qx * inv_z - o.x;
+            let dv = qy * inv_z - o.y;
+
+            let ju = Vector3::new(
+                (p[(0, 0)] * qz - qx * p[(2, 0)]) * inv_z2,
+                (p[(0, 1)] * qz - qx * p[(2, 1)]) * inv_z2,
+                (p[(0, 2)] * qz - qx * p[(2, 2)]) * inv_z2,
+            );
+            let jv = Vector3::new(
+                (p[(1, 0)] * qz - qy * p[(2, 0)]) * inv_z2,
+                (p[(1, 1)] * qz - qy * p[(2, 1)]) * inv_z2,
+                (p[(1, 2)] * qz - qy * p[(2, 2)]) * inv_z2,
+            );
+
+            h += ju * ju.transpose() + jv * jv.transpose();
+            g += ju * du + jv * dv;
+        }
+
+        let mut accepted = false;
+        for _ in 0..6 {
+            let mut h_damped = h;
+            for d in 0..3 {
+                h_damped[(d, d)] += lambda * h[(d, d)].abs().max(1e-12);
+            }
+            let Some(delta) = h_damped.lu().solve(&(-g)) else {
+                lambda *= 10.0;
+                continue;
+            };
+            if !delta.iter().all(|v| v.is_finite()) {
+                lambda *= 10.0;
+                continue;
+            }
+            let cand = x + delta;
+            if let Some(cand_cost) = reprojection_cost_sq(&cand, projections, obs)
+                && cand_cost < cost
+            {
+                let improvement = cost - cand_cost;
+                x = cand;
+                cost = cand_cost;
+                lambda = (lambda * 0.3).max(1e-12);
+                accepted = true;
+                if delta.norm() < step_tol || improvement < 1e-14 {
+                    return x;
+                }
+                break;
+            }
+            lambda *= 10.0;
+            if lambda > 1e12 {
+                return x;
+            }
+        }
+        if !accepted {
+            break;
+        }
+    }
+
+    x
+}
+
+/// Нормализованный DLT + нелинейное уточнение (13.4).
+///
+/// Для DLT пиксели переводятся в нормализованные координаты лучей `K⁻¹ [u, v, 1]`,
+/// а мировая система центрируется по центрам камер и масштабируется по базе —
+/// все столбцы матрицы A имеют порядок O(1) независимо от фокусного и единиц сцены.
+/// После DLT точка уточняется методом Левенберга–Марквардта по точной пиксельной
+/// ошибке репроекции.
 fn triangulate_points(
     points_2d: &[Vec<Point2<f64>>],
     projection_matrices: &[Matrix3x4<f64>],
+    camera_params: &RigExtrinsicsExport,
     centers: &[Vector3<f64>],
     min_parallax_angle_deg: f64,
 ) -> (Vec<PointContainer>, Vec<bool>) {
@@ -336,22 +459,74 @@ fn triangulate_points(
     let mut cheirality_rejected = 0usize;
     let mut parallax_rejected = 0usize;
 
+    // Нормализация мировых координат для обусловленности DLT:
+    // X = origin + scale * X_s => R·X + t = scale · (R·X_s + (R·origin + t) / scale)
+    let mut origin = Vector3::zeros();
+    for c in centers {
+        origin += c;
+    }
+    origin /= num_cameras as f64;
+    let scale = centers
+        .iter()
+        .map(|c| (c - origin).norm())
+        .fold(0.0f64, f64::max)
+        .max(1.0);
+
+    let scaled_extrinsics: Vec<Matrix3x4<f64>> = camera_params
+        .cam_se3_rig
+        .iter()
+        .map(|iso| {
+            let r = iso.rotation.to_rotation_matrix();
+            let t_scaled = (r * origin + iso.translation.vector) / scale;
+            let mut rt = Matrix3x4::zeros();
+            rt.fixed_view_mut::<3, 3>(0, 0).copy_from(r.matrix());
+            rt.fixed_view_mut::<3, 1>(0, 3).copy_from(&t_scaled);
+            rt
+        })
+        .collect();
+    let inv_intrinsics: Vec<(f64, f64, f64, f64)> = camera_params
+        .cameras
+        .iter()
+        .map(|cam| {
+            let intr = &cam.intrinsics;
+            (
+                if intr.fx.abs() > 1e-12 {
+                    1.0 / intr.fx
+                } else {
+                    1.0
+                },
+                if intr.fy.abs() > 1e-12 {
+                    1.0 / intr.fy
+                } else {
+                    1.0
+                },
+                intr.cx,
+                intr.cy,
+            )
+        })
+        .collect();
+    let mut obs_buf: Vec<Point2<f64>> = vec![Point2::origin(); num_cameras];
+
     for pt_i in 0..num_points {
-        // Строим матрицу A (2N × 4) для DLT
+        // Строим нормализованную матрицу A (2N × 4) для DLT
         let mut a = DMatrix::zeros(2 * num_cameras, 4);
 
         for cam_i in 0..num_cameras {
             let pt = points_2d[cam_i][pt_i];
-            let p = &projection_matrices[cam_i];
+            obs_buf[cam_i] = pt;
+            let (inv_fx, inv_fy, cx, cy) = inv_intrinsics[cam_i];
+            let xn = (pt.x - cx) * inv_fx;
+            let yn = (pt.y - cy) * inv_fy;
+            let rt = &scaled_extrinsics[cam_i];
 
-            // Строки: p.row(0) - u * p.row(2),  p.row(1) - v * p.row(2)
+            // Строки: rt.row(0) - x_n * rt.row(2), rt.row(1) - y_n * rt.row(2)
             for j in 0..4 {
-                a[(2 * cam_i, j)] = p[(0, j)] - pt.x * p[(2, j)];
-                a[(2 * cam_i + 1, j)] = p[(1, j)] - pt.y * p[(2, j)];
+                a[(2 * cam_i, j)] = rt[(0, j)] - xn * rt[(2, j)];
+                a[(2 * cam_i + 1, j)] = rt[(1, j)] - yn * rt[(2, j)];
             }
         }
 
-        // SVD: A = U·Σ·V^T. Последняя строка V^T -> искомая точка
+        // SVD: A = U·Σ·V^T. Последняя строка V^T -> искомая точка в нормализованной СК
         let svd = SVD::new(a, true, true);
         let v_t = svd.v_t.unwrap();
         let x_homog = v_t.row(3); // строка с минимальным сингулярным числом
@@ -362,16 +537,32 @@ fn triangulate_points(
             continue;
         }
 
-        let x = x_homog[0] / w;
-        let y = x_homog[1] / w;
-        let z = x_homog[2] / w;
+        let x_init = origin
+            + Vector3::new(x_homog[0] / w, x_homog[1] / w, x_homog[2] / w) * scale;
+
+        // Проверяем cheirality до уточнения, чтобы не уводить точки за камерой
+        let init_behind = projection_matrices.iter().any(|p| {
+            let proj_w = p[(2, 0)] * x_init.x
+                + p[(2, 1)] * x_init.y
+                + p[(2, 2)] * x_init.z
+                + p[(2, 3)];
+            !proj_w.is_finite() || proj_w <= 0.0
+        });
+        if init_behind {
+            cheirality_rejected += 1;
+            trace!("Точка {pt_i} за камерой (cheirality), пропускаем");
+            continue;
+        }
+
+        let x_ref = refine_triangulated_point(x_init, projection_matrices, &obs_buf, scale);
+        let (x, y, z) = (x_ref.x, x_ref.y, x_ref.z);
 
         // Reprojection error -> confidence
         let mut total_error = 0.0f64;
         let mut behind = false;
         for cam_i in 0..num_cameras {
             let p = &projection_matrices[cam_i];
-            let orig = points_2d[cam_i][pt_i];
+            let orig = obs_buf[cam_i];
 
             // P * [x, y, z, 1]^T -> (proj_x, proj_y, proj_w)
             let proj_x = p[(0, 0)] * x + p[(0, 1)] * y + p[(0, 2)] * z + p[(0, 3)];
@@ -1841,5 +2032,87 @@ per_cam_reproj_errors: [0.0, 0.0]
         assert!(text.lines().last() == Some("1.5 -2.5 145 10 20 30 0.9 42"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triangulate_normalized_dlt_handles_large_offset_and_narrow_fov_13_4() {
+        let mut export = synthetic_export(120.0);
+        // Узкоугольная оптика (как exp_2) и сильно сдвинутая мировая СК.
+        for cam in &mut export.cameras {
+            cam.intrinsics.fx = 8500.0;
+            cam.intrinsics.fy = 8500.0;
+            cam.intrinsics.cx = 640.0;
+            cam.intrinsics.cy = 400.0;
+        }
+        let world_shift = Vector3::new(100_000.0, -50_000.0, 200_000.0);
+        let r1 = nalgebra::UnitQuaternion::from_axis_angle(&Vector3::y_axis(), -0.5);
+        export.cam_se3_rig[0] = Iso3::from_parts(
+            nalgebra::Translation3::from(-world_shift),
+            nalgebra::UnitQuaternion::identity(),
+        );
+        let c1 = world_shift + Vector3::new(120.0, 0.0, 0.0);
+        export.cam_se3_rig[1] = Iso3::from_parts(
+            nalgebra::Translation3::from(-(r1 * c1)),
+            r1,
+        );
+
+        let truth = Point3::from(world_shift + Vector3::new(15.0, -8.0, 1500.0));
+        let projections = build_projection_matrices(&export);
+        let proj = |p: &Matrix3x4<f64>| {
+            let q = p * truth.to_homogeneous();
+            Point2::new(q.x / q.z, q.y / q.z)
+        };
+        let p0 = proj(&projections[0]);
+        let p1 = proj(&projections[1]);
+
+        let (pts, mask) = triangulate_points_multiple(&[vec![p0], vec![p1]], &export).unwrap();
+        assert_eq!(mask, vec![true]);
+        let err = (pts[0].p - truth).norm();
+        assert!(err < 1e-6, "ошибка нормализованной триангуляции {err}");
+    }
+
+    #[test]
+    fn triangulate_nonlinear_refinement_reduces_reprojection_error_13_4() {
+        // Асимметричная перспектива (разные расстояния до камер + наклон):
+        // на шумном наблюдении линейный DLT не совпадает с минимумом геометрической
+        // ошибки репроекции в пикселях, а LM строго уменьшает её.
+        let mut export = synthetic_export(150.0);
+        let r1 = nalgebra::UnitQuaternion::from_axis_angle(&Vector3::y_axis(), -0.65);
+        let c1 = Vector3::new(150.0, 40.0, 60.0);
+        export.cam_se3_rig[1] = Iso3::from_parts(nalgebra::Translation3::from(-(r1 * c1)), r1);
+
+        let truth = Point3::new(25.0, -15.0, 220.0);
+        let projections = build_projection_matrices(&export);
+        let proj = |p: &Matrix3x4<f64>| {
+            let q = p * truth.to_homogeneous();
+            Point2::new(q.x / q.z, q.y / q.z)
+        };
+        let obs = [
+            Point2::new(proj(&projections[0]).x + 2.5, proj(&projections[0]).y - 1.8),
+            Point2::new(proj(&projections[1]).x - 1.2, proj(&projections[1]).y + 2.1),
+        ];
+
+        // Грубое начальное приближение (сырой DLT без уточнения)
+        let mut a = DMatrix::zeros(4, 4);
+        for (i, p) in projections.iter().enumerate() {
+            for j in 0..4 {
+                a[(2 * i, j)] = p[(0, j)] - obs[i].x * p[(2, j)];
+                a[(2 * i + 1, j)] = p[(1, j)] - obs[i].y * p[(2, j)];
+            }
+        }
+        let svd = SVD::new(a, true, true);
+        let row = svd.v_t.unwrap().row(3).into_owned();
+        let raw_dlt = Vector3::new(row[0] / row[3], row[1] / row[3], row[2] / row[3]);
+        let raw_cost = reprojection_cost_sq(&raw_dlt, &projections, &obs).unwrap();
+
+        let (pts, mask) =
+            triangulate_points_multiple(&[vec![obs[0]], vec![obs[1]]], &export).unwrap();
+        assert_eq!(mask, vec![true]);
+        let refined_cost = reprojection_cost_sq(&pts[0].p.coords, &projections, &obs).unwrap();
+
+        assert!(
+            refined_cost < raw_cost - 1e-4,
+            "уточнение должно строго снижать ошибку репроекции: refined={refined_cost}, raw_dlt={raw_cost}"
+        );
     }
 }

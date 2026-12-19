@@ -15,7 +15,7 @@ use vision_calibration::{
     common::RigIntrinsicsManualInit,
     core::{
         CameraParams, CorrespondenceView, DistortionParams, FxFyCxCy, NoMeta, PlanarDataset,
-        RigView, RigViewObs, View,
+        ProjectionParams, RigView, RigViewObs, SensorParams, View,
     },
     optim::RobustLoss,
     planar_intrinsics::{
@@ -692,12 +692,34 @@ pub fn save_calibration_to_yaml(
     Ok(())
 }
 
+/// Проверяет, что все камеры экспорта используют модель pinhole без наклона
+/// сенсора (16.3): реконструкция строит `K [R|t]` и не поддерживает Scheimpflug
+/// или иные модели проекции.
+pub fn validate_pinhole_export(export: &RigExtrinsicsExport) -> Result<(), String> {
+    for (i, cam) in export.cameras.iter().enumerate() {
+        if !matches!(cam.projection, ProjectionParams::Pinhole) {
+            return Err(format!(
+                "Камера {i}: неподдерживаемая модель проекции {:?} (поддерживается только Pinhole)",
+                cam.projection
+            ));
+        }
+        if !matches!(cam.sensor, SensorParams::Identity) {
+            return Err(format!(
+                "Камера {i}: неподдерживаемая модель сенсора {:?} (наклонный сенсор Scheimpflug не поддерживается реконструкцией)",
+                cam.sensor
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn load_calibration_from_yaml(
     path: &Path,
 ) -> Result<RigExtrinsicsExport, Box<dyn std::error::Error>> {
     let yaml = std::fs::read_to_string(path)?;
     let compact_yaml = remove_top_level_yaml_field(&yaml, "per_feature_residuals");
     let export: RigExtrinsicsExport = serde_yml::from_str(&compact_yaml)?;
+    validate_pinhole_export(&export)?;
     Ok(export)
 }
 
@@ -748,6 +770,58 @@ mod yaml_tests {
             remove_top_level_yaml_field(yaml, "per_feature_residuals"),
             yaml
         );
+    }
+
+    #[test]
+    fn rejects_scheimpflug_sensor_in_calibration_yaml_16_3() {
+        use super::{load_calibration_from_yaml, validate_pinhole_export};
+        use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
+
+        let yaml = r#"kind: rig_extrinsics
+schema_version: 1
+cameras:
+  - projection:
+      type: pinhole
+    distortion:
+      type: brown_conrady5
+      k1: 0.0
+      k2: 0.0
+      k3: 0.0
+      p1: 0.0
+      p2: 0.0
+      iters: 8
+    sensor:
+      type: scheimpflug
+      tilt_x: 0.05
+      tilt_y: 0.0
+    intrinsics:
+      fx: 1000.0
+      fy: 1000.0
+      cx: 640.0
+      cy: 400.0
+cam_se3_rig:
+  - rotation: [0.0, 0.0, 0.0, 1.0]
+    translation: [0.0, 0.0, 0.0]
+rig_se3_target: []
+mean_reproj_error: 0.0
+per_cam_reproj_errors: [0.0]
+"#;
+        let export: RigExtrinsicsExport =
+            serde_yml::from_str(yaml).expect("parse scheimpflug export");
+
+        let err = validate_pinhole_export(&export)
+            .expect_err("Scheimpflug сенсор должен отклоняться (16.3)");
+        assert!(err.contains("Scheimpflug"));
+
+        let path = std::env::temp_dir().join(format!(
+            "fv_scheimpflug_16_3_{}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(&path, yaml).expect("write temp yaml");
+        let load_err = load_calibration_from_yaml(&path)
+            .expect_err("load_calibration_from_yaml должен отклонять Scheimpflug");
+        let _ = std::fs::remove_file(&path);
+        assert!(load_err.to_string().contains("Scheimpflug"));
     }
 }
 

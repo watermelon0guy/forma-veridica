@@ -88,43 +88,58 @@ fn marker_adjacent_charuco_corner_ids(board: &CharucoBoard, marker_id: i32) -> V
     .collect()
 }
 
-// After find_marker_quads: remove quads with nearly coincident centers.
-// Threshold is proportional to the smaller perimeter (0.125×), matching
-// OpenCV's minMarkerDistanceRate logic.
+/// Консервативный предел коррекции битов (OpenCV `errorCorrectionRate = 0.6`, 6.8):
+/// для крупных словарей (например, DICT_6X6_100: 5 -> 3 бита) снижает риск
+/// ложных срабатываний на фоне, сохраняя 1-битную коррекцию для словарей с max=1.
+fn effective_max_correction_bits(dict: &calib_targets::aruco::Dictionary) -> u8 {
+    let max_bits = dict.max_correction_bits();
+    if max_bits <= 1 {
+        max_bits
+    } else {
+        ((max_bits as f32) * 0.6).floor().max(1.0) as u8
+    }
+}
+
+/// Убирает дубликаты контуров одного и того же квадрата внутри одного масштаба
+/// бинаризации (6.6).
+///
+/// В отличие от прежнего first-wins по одному центру:
+/// 1) сначала идут контуры с большим числом точек и большим периметром (качественнее);
+/// 2) концентрические квадраты разного размера (например, белая клетка доски
+///    вокруг вписанного в неё маркера) не подавляют друг друга — сравниваем
+///    только пары с близкими периметрами (`max / min <= 1.25`).
+///
+/// Между разными масштабами бинаризации выбор победителя делает
+/// `dedup_decoded_markers` уже по реальному качеству декодирования
+/// `(hamming, border_score)`.
 fn dedup_quads(quads: &mut Vec<QuadWithContour>) {
-    let mut kept: Vec<QuadWithContour> = Vec::new();
+    quads.sort_by(|a, b| {
+        b.contour
+            .len()
+            .cmp(&a.contour.len())
+            .then_with(|| quad_perimeter(&b.corners).total_cmp(&quad_perimeter(&a.corners)))
+    });
+
+    let mut kept: Vec<(QuadWithContour, Point2<f32>, f32)> = Vec::with_capacity(quads.len());
     for quad in quads.drain(..) {
         let center = quad
             .corners
             .iter()
             .fold(Point2::origin(), |a, p| a + p.coords)
             / 4.0;
-        let perimeter = {
-            let q = &quad.corners;
-            (q[1] - q[0]).norm()
-                + (q[2] - q[1]).norm()
-                + (q[3] - q[2]).norm()
-                + (q[0] - q[3]).norm()
-        };
+        let perimeter = quad_perimeter(&quad.corners);
 
-        let is_dup = kept.iter().any(|k: &QuadWithContour| {
-            let kc = k.corners.iter().fold(Point2::origin(), |a, p| a + p.coords) / 4.0;
-            let kp = {
-                let q = &k.corners;
-                (q[1] - q[0]).norm()
-                    + (q[2] - q[1]).norm()
-                    + (q[3] - q[2]).norm()
-                    + (q[0] - q[3]).norm()
-            };
-            let threshold = perimeter.min(kp) * 0.125;
-            (center - kc).norm() < threshold
+        let is_dup = kept.iter().any(|(_, kc, kp)| {
+            let min_p = perimeter.min(*kp);
+            let max_p = perimeter.max(*kp);
+            max_p <= min_p * 1.25 && (center - *kc).norm() < min_p * 0.125
         });
 
         if !is_dup {
-            kept.push(quad);
+            kept.push((quad, center, perimeter));
         }
     }
-    *quads = kept;
+    *quads = kept.into_iter().map(|(q, _, _)| q).collect();
 }
 
 /// Билинейная интерполяция значения пикселя в субпиксельных координатах.
@@ -302,8 +317,6 @@ pub fn detect_aruco_markers(
         return Vec::new();
     }
 
-    dedup_quads(&mut quads);
-
     // Отбрасываем quads, касающиеся границы изображения
     let (iw, ih) = (img.width() as f32, img.height() as f32);
     let border = params.border_px;
@@ -337,7 +350,7 @@ pub fn detect_aruco_markers(
         height: img.height() as usize,
         data: img.as_raw(),
     };
-    let matcher = Matcher::new(*dict, dict.max_correction_bits());
+    let matcher = Matcher::new(*dict, effective_max_correction_bits(dict));
 
     let cfg = ScanDecodeConfig::default()
         .with_border_bits(border_bits)
@@ -877,66 +890,63 @@ fn refine_corner_lines(quad: &mut [Point2<f32>; 4], contour: &[Point2<i32>]) {
     }
 }
 
-/// МНК-аппроксимация линии ax + by + c = 0.
-/// Возвращает (a, b, c) нормализованные.
+/// МНК-аппроксимация линии ax + by + c = 0 в центрированных координатах (f64, 6.10).
 fn fit_line_lsq(points: &[Point2<f32>]) -> (f32, f32, f32) {
     if points.len() < 2 {
         return (1.0, 0.0, 0.0);
     }
 
-    // Находим границы
     let mut min_x = points[0].x;
     let mut max_x = points[0].x;
     let mut min_y = points[0].y;
     let mut max_y = points[0].y;
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
 
     for p in points {
         min_x = min_x.min(p.x);
         max_x = max_x.max(p.x);
         min_y = min_y.min(p.y);
         max_y = max_y.max(p.y);
+        sum_x += p.x as f64;
+        sum_y += p.y as f64;
     }
 
+    let n = points.len() as f64;
+    let mean_x = sum_x / n;
+    let mean_y = sum_y / n;
     let dx = max_x - min_x;
     let dy = max_y - min_y;
 
+    let mut sxx = 0.0f64;
+    let mut syy = 0.0f64;
+    let mut sxy = 0.0f64;
+    for p in points {
+        let ux = p.x as f64 - mean_x;
+        let uy = p.y as f64 - mean_y;
+        sxx += ux * ux;
+        syy += uy * uy;
+        sxy += ux * uy;
+    }
+
     if dx > dy {
-        // Линия ближе к горизонтальной: y = k*x + b
-        // Решаем МНК для y = k*x + b
-        let n = points.len() as f32;
-        let sum_x: f32 = points.iter().map(|p| p.x).sum();
-        let sum_y: f32 = points.iter().map(|p| p.y).sum();
-        let sum_x2: f32 = points.iter().map(|p| p.x * p.x).sum();
-        let sum_xy: f32 = points.iter().map(|p| p.x * p.y).sum();
-
-        let denom = n * sum_x2 - sum_x * sum_x;
-        if denom.abs() < 1e-6 {
-            return (0.0, 1.0, -sum_y / n); // Вертикальная линия примерно
+        // Линия ближе к горизонтальной: y = k * x + b => kx - y + b = 0
+        if sxx <= 1e-12 {
+            // Все x совпали — вертикальная линия x - mean_x = 0 (6.10).
+            return (1.0, 0.0, -mean_x as f32);
         }
-
-        let k = (n * sum_xy - sum_x * sum_y) / denom;
-        let b = (sum_y - k * sum_x) / n;
-
-        // Преобразуем y = kx + b в ax + by + c = 0  =>  kx - y + b = 0
-        (k, -1.0, b)
+        let k = sxy / sxx;
+        let b = mean_y - k * mean_x;
+        (k as f32, -1.0, b as f32)
     } else {
-        // Линия ближе к вертикальной: x = k*y + b
-        let n = points.len() as f32;
-        let sum_x: f32 = points.iter().map(|p| p.x).sum();
-        let sum_y: f32 = points.iter().map(|p| p.y).sum();
-        let sum_y2: f32 = points.iter().map(|p| p.y * p.y).sum();
-        let sum_xy: f32 = points.iter().map(|p| p.x * p.y).sum();
-
-        let denom = n * sum_y2 - sum_y * sum_y;
-        if denom.abs() < 1e-6 {
-            return (1.0, 0.0, -sum_x / n); // Горизонтальная линия примерно
+        // Линия ближе к вертикальной: x = k * y + b => x - ky - b = 0
+        if syy <= 1e-12 {
+            // Все y совпали — горизонтальная линия y - mean_y = 0 (6.10).
+            return (0.0, 1.0, -mean_y as f32);
         }
-
-        let k = (n * sum_xy - sum_x * sum_y) / denom;
-        let b = (sum_x - k * sum_y) / n;
-
-        // Преобразуем x = ky + b в ax + by + c = 0  =>  x - ky - b = 0
-        (1.0, -k, -b)
+        let k = sxy / syy;
+        let b = mean_x - k * mean_y;
+        (1.0, -k as f32, -b as f32)
     }
 }
 
@@ -962,16 +972,19 @@ pub fn find_marker_quads(gray: &GrayImage) -> Vec<QuadWithContour> {
     let min_perimeter = (0.03 * max_dim) as usize;
     let max_perimeter = (4.0 * max_dim) as usize;
 
-    for win_size in [13, 23] {
-        let binary = adaptive_threshold(gray, win_size, 7);
+    // imageproc::adaptive_threshold принимает именно радиус (6.4):
+    // фактическое окно = 2 * block_radius + 1 (13x13, 23x23, 47x47 px).
+    for block_radius in [6u32, 11, 23] {
+        let binary = adaptive_threshold(gray, block_radius, 7);
 
         let contours: Vec<imageproc::contours::Contour<i32>> = find_contours(&binary);
         trace!(
-            "find_marker_quads: win={}, {} raw contours",
-            win_size,
+            "find_marker_quads: block_radius={} (win={}), {} raw contours",
+            block_radius,
+            2 * block_radius + 1,
             contours.len()
         );
-        let mut kept = 0usize;
+        let mut scale_quads = Vec::new();
 
         for c in &contours {
             let n = c.points.len();
@@ -1012,10 +1025,15 @@ pub fn find_marker_quads(gray: &GrayImage) -> Vec<QuadWithContour> {
             let contour: Vec<Point2<i32>> =
                 c.points.iter().map(|p| Point2::new(p.x, p.y)).collect();
 
-            all_quads.push(QuadWithContour { corners, contour });
-            kept += 1;
+            scale_quads.push(QuadWithContour { corners, contour });
         }
-        trace!("find_marker_quads: win={}, kept={} quads", win_size, kept);
+        dedup_quads(&mut scale_quads);
+        trace!(
+            "find_marker_quads: block_radius={}, kept={} quads",
+            block_radius,
+            scale_quads.len()
+        );
+        all_quads.extend(scale_quads);
     }
     trace!("find_marker_quads: total quads={}", all_quads.len());
     all_quads
@@ -1092,7 +1110,8 @@ fn min_corner_distance_sq(poly: &[imageproc::point::Point<i32>]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_marker_homographies, dedup_decoded_markers, filter_bad_charuco_corners,
+        QuadWithContour, build_marker_homographies, dedup_decoded_markers, dedup_quads,
+        effective_max_correction_bits, filter_bad_charuco_corners, fit_line_lsq,
         interpolate_charuco_corners, marker_adjacent_charuco_corner_ids,
     };
     use calib_targets::{
@@ -1398,5 +1417,73 @@ mod tests {
         let first = detection_with_quality(1, 0, 0.9, 0);
         let second = detection_with_quality(2, 1, 0.8, 1);
         assert_eq!(dedup_decoded_markers(vec![first, second]).len(), 2);
+    }
+
+    #[test]
+    fn dedup_quads_keeps_concentric_and_prefers_better_contour_6_6() {
+        let center = Point2::new(100.0, 100.0);
+        // Концентрический внешний квадрат (белая клетка доски вокруг маркера)
+        let outer_cell = QuadWithContour {
+            corners: centered_square(center, 40.0),
+            contour: vec![Point2::new(0, 0); 160],
+        };
+        // Два дубликата самого маркера: первый хуже (короче контур), второй лучше
+        let weak_marker = QuadWithContour {
+            corners: centered_square(Point2::new(100.5, 99.5), 20.0),
+            contour: vec![Point2::new(0, 0); 40],
+        };
+        let strong_marker = QuadWithContour {
+            corners: centered_square(center, 21.0),
+            contour: vec![Point2::new(0, 0); 84],
+        };
+
+        let mut quads = vec![outer_cell, weak_marker, strong_marker];
+        dedup_quads(&mut quads);
+        assert_eq!(
+            quads.len(),
+            2,
+            "внешняя клетка не должна подавлять вписанный маркер, а дубликаты маркера должны схлопнуться"
+        );
+        assert_eq!(quads[0].contour.len(), 160);
+        assert_eq!(quads[1].contour.len(), 84);
+    }
+
+    #[test]
+    fn effective_max_correction_bits_is_conservative_6_8() {
+        assert_eq!(effective_max_correction_bits(&builtins::DICT_6X6_100), 3);
+        assert_eq!(effective_max_correction_bits(&builtins::DICT_4X4_100), 1);
+        assert_eq!(effective_max_correction_bits(&builtins::DICT_4X4_1000), 0);
+    }
+
+    #[test]
+    fn fit_line_lsq_handles_horizontal_vertical_and_degenerate_6_10() {
+        // Горизонтальная линия y = 500 на больших координатах
+        let horiz = [
+            Point2::new(1000.0, 500.0),
+            Point2::new(1020.0, 500.0),
+            Point2::new(1040.0, 500.0),
+        ];
+        let (a, b, c) = fit_line_lsq(&horiz);
+        for p in horiz {
+            assert!((a * p.x + b * p.y + c).abs() < 1e-4);
+        }
+
+        // Вертикальная линия x = 900
+        let vert = [
+            Point2::new(900.0, 100.0),
+            Point2::new(900.0, 150.0),
+            Point2::new(900.0, 200.0),
+        ];
+        let (a, b, c) = fit_line_lsq(&vert);
+        for p in vert {
+            assert!((a * p.x + b * p.y + c).abs() < 1e-4);
+        }
+
+        // Вырожденный случай: все точки совпали (dx == dy == 0, syy == 0)
+        // должен вернуть горизонтальную линию y = mean_y, проходящую через точку.
+        let same = [Point2::new(42.0, 77.0), Point2::new(42.0, 77.0)];
+        let (a, b, c) = fit_line_lsq(&same);
+        assert!((a * 42.0 + b * 77.0 + c).abs() < 1e-4);
+        assert!((a.abs() < 1e-6 && (b - 1.0).abs() < 1e-6), "got ({a}, {b}, {c})");
     }
 }
