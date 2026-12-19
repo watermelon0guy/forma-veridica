@@ -10,7 +10,7 @@ use imageproc::{
 };
 use log::trace;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nalgebra::Point2;
 
@@ -21,6 +21,45 @@ use crate::calibration::params::DetectionParams;
 pub struct QuadWithContour {
     pub corners: [Point2<f32>; 4],
     pub contour: Vec<Point2<i32>>,
+}
+
+/// Фиксированный масштаб сэмплирования клеток при декодировании маркеров.
+///
+/// В calib-targets-aruco 0.18 сэмплирование нормализуется гомографией клетки,
+/// поэтому масштаб не должен зависеть от медианы периметров всех quads в кадре:
+/// фон и крупные объекты больше не могут обнулить декодирование маркеров.
+const DECODE_PX_PER_SQUARE: f32 = 60.0;
+
+/// Родители ChArUco-угла: (индекс маркера, углы маркера в кадре).
+type CornerMarkers = HashMap<usize, Vec<(usize, [Point2<f32>; 4])>>;
+
+/// Родители ChArUco-угла: (marker_id, гомография, центр маркера в кадре).
+type CornerHomographies<'a> = HashMap<usize, Vec<(u32, &'a Homography, Point2<f32>)>>;
+
+fn quad_perimeter(corners: &[Point2<f32>; 4]) -> f32 {
+    let d01 = (corners[1] - corners[0]).norm();
+    let d12 = (corners[2] - corners[1]).norm();
+    let d23 = (corners[3] - corners[2]).norm();
+    let d30 = (corners[0] - corners[3]).norm();
+    d01 + d12 + d23 + d30
+}
+
+/// Оставляет по одному детекту на каждый marker.id.
+///
+/// Декодирование идёт чанками, и `dedup_by_id` внутри
+/// `scan_decode_markers_in_cells` видит только свой чанк, поэтому одинаковый id
+/// может прийти из разных чанков. Лучший детект выбирается по `hamming`
+/// (меньше — лучше), затем по `border_score` (больше — лучше), затем по
+/// `gc.u` (меньше — лучше) для детерминированности.
+fn dedup_decoded_markers(mut markers: Vec<MarkerDetection>) -> Vec<MarkerDetection> {
+    markers.sort_by(|a, b| {
+        a.hamming
+            .cmp(&b.hamming)
+            .then_with(|| b.border_score.total_cmp(&a.border_score))
+            .then_with(|| a.gc.u.cmp(&b.gc.u))
+    });
+    let mut seen: HashSet<u32> = HashSet::with_capacity(markers.len());
+    markers.into_iter().filter(|m| seen.insert(m.id)).collect()
 }
 
 /// Возвращает все внутренние ChArUco-углы, прилегающие к клетке маркера.
@@ -278,27 +317,19 @@ pub fn detect_aruco_markers(
         return Vec::new();
     }
 
-    // Уточнение углов: сначала через линии контура, потом cornerSubPix
+    // Уточняем геометрию вершин по линиям контура ДО декодирования:
+    // Douglas-Peucker (eps = 3% периметра) может сдвигать вершины на 2–4 px,
+    // что ломает гомографию декодера на мелких маркерах. Это дешёвый МНК по
+    // точкам контура без чтения пикселей. Тяжёлый cornerSubPix и размерный
+    // фильтр идут уже после декодирования — только на настоящих маркерах.
     for quad in &mut quads {
-        // 1. Уточнение через аппроксимацию линий (использует весь контур)
         refine_corner_lines(&mut quad.corners, &quad.contour);
-
-        // 2. Уточнение через cornerSubPix (локальное уточнение)
-        for corner in quad.corners.iter_mut() {
-            refine_corner(
-                img,
-                corner,
-                params.refine_window_px,
-                -1,
-                params.refine_iterations,
-                params.refine_epsilon,
-            );
-        }
     }
 
     let cells: Vec<MarkerCell> = quads
         .iter()
-        .map(|q| MarkerCell::new(Coord::new(0, 0), q.corners))
+        .enumerate()
+        .map(|(quad_idx, q)| MarkerCell::new(Coord::new(quad_idx as i32, 0), q.corners))
         .collect();
 
     let view = GrayImageView {
@@ -308,45 +339,6 @@ pub fn detect_aruco_markers(
     };
     let matcher = Matcher::new(*dict, dict.max_correction_bits());
 
-    let mut perimeters: Vec<f32> = quads
-        .iter()
-        .map(|q| {
-            let d01 = (q.corners[1] - q.corners[0]).norm();
-            let d12 = (q.corners[2] - q.corners[1]).norm();
-            let d23 = (q.corners[3] - q.corners[2]).norm();
-            let d30 = (q.corners[0] - q.corners[3]).norm();
-            d01 + d12 + d23 + d30
-        })
-        .collect();
-    perimeters.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let px_per_square = perimeters[perimeters.len() / 2] / 4.0;
-
-    // Фильтруем слишком мелкие и слишком крупные quads
-    let min_perimeter = px_per_square * 4.0 * params.min_size_rel;
-    let max_perimeter = px_per_square * 4.0 * params.max_size_rel;
-    let filtered_cells: Vec<MarkerCell> = cells
-        .into_iter()
-        .filter(|cell| {
-            let q = &cell.corners_img;
-            let d01 = (q[1] - q[0]).norm();
-            let d12 = (q[2] - q[1]).norm();
-            let d23 = (q[3] - q[2]).norm();
-            let d30 = (q[0] - q[3]).norm();
-            let p = d01 + d12 + d23 + d30;
-            p >= min_perimeter && p <= max_perimeter
-        })
-        .collect();
-    trace!(
-        "detect_aruco_markers: {} cells after size filter (min={:.0}, max={:.0})",
-        filtered_cells.len(),
-        min_perimeter,
-        max_perimeter
-    );
-
-    if filtered_cells.is_empty() {
-        return Vec::new();
-    }
-
     let cfg = ScanDecodeConfig::default()
         .with_border_bits(border_bits)
         .with_inset_frac(0.04)
@@ -355,10 +347,78 @@ pub fn detect_aruco_markers(
         .with_dedup_by_id(true)
         .with_multi_threshold(true);
 
-    let markers: Vec<_> = filtered_cells
+    let decoded: Vec<MarkerDetection> = cells
         .par_chunks(32)
-        .flat_map(|chunk| scan_decode_markers_in_cells(&view, chunk, px_per_square, &cfg, &matcher))
+        .flat_map(|chunk| {
+            scan_decode_markers_in_cells(&view, chunk, DECODE_PX_PER_SQUARE, &cfg, &matcher)
+        })
         .collect();
+    let mut markers = dedup_decoded_markers(decoded);
+    trace!(
+        "detect_aruco_markers: {} decoded markers from {} quads",
+        markers.len(),
+        quads.len()
+    );
+    if markers.is_empty() {
+        return Vec::new();
+    }
+
+    // Размерный фильтр по медиане периметров ТОЛЬКО декодированных маркеров.
+    // При < 3 маркерах медиану не считаем: пара маркеров не должна отбросить
+    // сама себя.
+    let mut perimeters: Vec<f32> = markers
+        .iter()
+        .filter_map(|m| m.corners_img.as_ref().map(quad_perimeter))
+        .collect();
+    if markers.len() >= 3 && perimeters.len() >= 3 {
+        perimeters.sort_by(|a, b| a.total_cmp(b));
+        let median = perimeters[perimeters.len() / 2];
+        let min_perimeter = median * params.min_size_rel;
+        let max_perimeter = median * params.max_size_rel;
+        markers.retain(|m| match m.corners_img {
+            Some(corners) => {
+                let p = quad_perimeter(&corners);
+                p >= min_perimeter && p <= max_perimeter
+            }
+            None => true,
+        });
+        trace!(
+            "detect_aruco_markers: {} markers after size filter (min={:.1}, max={:.1})",
+            markers.len(),
+            min_perimeter,
+            max_perimeter
+        );
+    }
+    if markers.is_empty() {
+        return Vec::new();
+    }
+
+    // Subpixel-уточнение только для выживших декодированных маркеров.
+    // Окно cornerSubPix адаптивное: на мелких маркерах оно не захватывает
+    // внутренний битовый паттерн, на крупных ограничено refine_window_px.
+    for marker in &mut markers {
+        if let Some(mut corners) = marker.corners_img {
+            let d01 = (corners[1] - corners[0]).norm();
+            let d12 = (corners[2] - corners[1]).norm();
+            let d23 = (corners[3] - corners[2]).norm();
+            let d30 = (corners[0] - corners[3]).norm();
+            let min_side = d01.min(d12).min(d23).min(d30);
+            let win =
+                ((min_side * 0.2).floor() as u32).clamp(1, params.refine_window_px.max(1));
+            for corner in corners.iter_mut() {
+                refine_corner(
+                    img,
+                    corner,
+                    win,
+                    -1,
+                    params.refine_iterations,
+                    params.refine_epsilon,
+                );
+            }
+            marker.corners_img = Some(corners);
+        }
+        marker.gc = Coord::new(0, 0);
+    }
     markers
 }
 
@@ -394,7 +454,19 @@ pub fn build_marker_homographies(
             Point2::new(cx - half, cy + half), // BL
         ];
         let dst = match marker.corners_img {
-            Some(img_corners) => img_corners,
+            Some(img_corners) => {
+                // observed_code == rotate(dict_code, rotation), где rotation = 1 —
+                // поворот на 90° по часовой стрелке в экранных координатах.
+                // corners_img упорядочены по геометрии кадра (TL, TR, BR, BL),
+                // поэтому канонический TL маркера лежит в img_corners[rot].
+                let rot = (marker.rotation as usize) % 4;
+                [
+                    img_corners[rot],
+                    img_corners[(rot + 1) % 4],
+                    img_corners[(rot + 2) % 4],
+                    img_corners[(rot + 3) % 4],
+                ]
+            }
             None => {
                 trace!(
                     "build_marker_homographies: marker id={} has no corners_img",
@@ -531,7 +603,7 @@ pub fn filter_bad_charuco_corners(
     }
 
     // Build reverse mapping: corner_id → Vec<(marker_index, marker_corners)>
-    let mut corner_to_markers: HashMap<usize, Vec<(usize, [Point2<f32>; 4])>> = HashMap::new();
+    let mut corner_to_markers: CornerMarkers = HashMap::new();
     for (m_idx, marker) in markers.iter().enumerate() {
         let mc = match marker.corners_img {
             Some(c) => c,
@@ -549,12 +621,26 @@ pub fn filter_bad_charuco_corners(
             _ => return true, // keep corners with too few parents (can't validate)
         };
 
+        // Родители сортируются по расстоянию от угла до ближайшего угла
+        // маркера (tie-break по индексу маркера), берём двух ближайших.
+        let mut candidates: Vec<(f32, usize, [Point2<f32>; 4])> = parents
+            .iter()
+            .map(|(m_idx, mc)| {
+                let min_d = mc
+                    .iter()
+                    .map(|corner| ((pt.x - corner.x).powi(2) + (pt.y - corner.y).powi(2)).sqrt())
+                    .fold(f32::MAX, f32::min);
+                (min_d, *m_idx, *mc)
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let selected = &candidates[..2.min(candidates.len())];
+
         // ── 1. max distance to two parent marker corners ──
         let mut max_dist_to_parents = 0.0f32;
         let mut nearest_info: Vec<([Point2<f32>; 4], usize)> = Vec::new();
 
-        for parent_idx in 0..2.min(parents.len()) {
-            let mc = parents[parent_idx].1;
+        for (_, _, mc) in selected {
             let mut min_d = f32::MAX;
             let mut best_c_idx = 0usize;
             for (c_idx, corner) in mc.iter().enumerate() {
@@ -565,14 +651,20 @@ pub fn filter_bad_charuco_corners(
                 }
             }
             max_dist_to_parents = max_dist_to_parents.max(min_d);
-            nearest_info.push((mc, best_c_idx));
+            nearest_info.push((*mc, best_c_idx));
         }
 
         // ── 2. min distance to OTHER markers' centers ──
-        let parent_indices: Vec<usize> = parents.iter().take(2).map(|(idx, _)| *idx).collect();
+        let parent_indices: Vec<usize> =
+            selected.iter().map(|(_, m_idx, _)| *m_idx).collect();
         let mut min_dist_to_others = f32::MAX;
         for (m_idx, marker) in markers.iter().enumerate() {
             if parent_indices.contains(&m_idx) {
+                continue;
+            }
+            // Маркеры вне доски — не посторонние на доске: они не должны
+            // удалять корректно интерполированный угол.
+            if board.marker_cell(marker.id as i32).is_none() {
                 continue;
             }
             let mc = match marker.corners_img {
@@ -629,14 +721,23 @@ pub fn interpolate_charuco_corners(
 ) -> Vec<(usize, Point2<f32>)> {
     let mut corners = Vec::new();
 
-    // Store (marker_id, homography) pairs so we can sort by marker_id
-    let mut corner_to_homographies: HashMap<usize, Vec<(u32, &Homography)>> = HashMap::new();
+    // (marker_id, гомография, проекция центра маркера в кадр)
+    let mut corner_to_homographies: CornerHomographies<'_> = HashMap::new();
+    let cell_size = board.spec().cell_size;
     for (marker_id, h) in transforms {
+        let Some((sx, sy)) = board.marker_cell(*marker_id as i32) else {
+            continue;
+        };
+        let marker_center_xy = Point2::new(
+            (sx as f32 + 0.5) * cell_size,
+            (sy as f32 + 0.5) * cell_size,
+        );
+        let marker_center_img = h.apply(marker_center_xy);
         for c_id in marker_adjacent_charuco_corner_ids(board, *marker_id as i32) {
             corner_to_homographies
                 .entry(c_id)
                 .or_default()
-                .push((*marker_id, h));
+                .push((*marker_id, h, marker_center_img));
         }
     }
 
@@ -652,25 +753,30 @@ pub fn interpolate_charuco_corners(
                 None => continue,
             };
 
-            // Collect projections, sorted by marker_id for deterministic ordering
-            let projections: Vec<Point2<f32>> = corner_to_homographies
-                .get(&corner_id)
-                .map(|hs| {
-                    let mut pairs: Vec<(u32, Point2<f32>)> =
-                        hs.iter().map(|(mid, h)| (*mid, h.apply(obj_xy))).collect();
-                    pairs.sort_by_key(|(mid, _)| *mid);
-                    pairs.into_iter().map(|(_, pt)| pt).collect()
-                })
-                .unwrap_or_default();
-
-            // Use at most 2 closest projections (matching OpenCV's nearestMarkerIdx[:2])
-            if projections.len() >= min_markers {
-                let n = projections.len().min(2);
-                let sum: Point2<f32> = projections[..n]
+            // Проекции родителей сортируем по расстоянию в кадре от проекции
+            // угла до проекции центра родительского маркера: чем ближе центр
+            // в кадре, тем точнее локальная экстраполяция гомографии.
+            if let Some(hs) = corner_to_homographies.get(&corner_id) {
+                let mut projections: Vec<(f32, u32, Point2<f32>)> = hs
                     .iter()
-                    .fold(Point2::origin(), |acc, p| acc + p.coords);
-                let avg = Point2::new(sum.x / n as f32, sum.y / n as f32);
-                corners.push((corner_id, avg));
+                    .map(|(mid, h, marker_center_img)| {
+                        let projected = h.apply(obj_xy);
+                        let dist_sq = (projected - *marker_center_img).norm_squared();
+                        (dist_sq, *mid, projected)
+                    })
+                    .collect();
+                projections
+                    .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+                // Use at most 2 closest projections (matching OpenCV's nearestMarkerIdx[:2])
+                if projections.len() >= min_markers {
+                    let n = projections.len().min(2);
+                    let sum: Point2<f32> = projections[..n]
+                        .iter()
+                        .fold(Point2::origin(), |acc, p| acc + p.2.coords);
+                    let avg = Point2::new(sum.x / n as f32, sum.y / n as f32);
+                    corners.push((corner_id, avg));
+                }
             }
         }
     }
@@ -981,4 +1087,316 @@ fn min_corner_distance_sq(poly: &[imageproc::point::Point<i32>]) -> f64 {
         min_d = min_d.min(dx * dx + dy * dy);
     }
     min_d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_marker_homographies, dedup_decoded_markers, filter_bad_charuco_corners,
+        interpolate_charuco_corners, marker_adjacent_charuco_corner_ids,
+    };
+    use calib_targets::{
+        Coord,
+        aruco::{MarkerDetection, builtins},
+        charuco::{CharucoBoard, CharucoBoardSpec},
+    };
+    use nalgebra::Point2;
+    use std::collections::HashMap;
+
+    const ROWS: u32 = 5;
+    const COLS: u32 = 4;
+    const CELL: f32 = 20.0;
+    const MARKER_SIZE_REL: f32 = 0.55;
+
+    fn test_board() -> CharucoBoard {
+        CharucoBoard::new(CharucoBoardSpec::new(
+            ROWS,
+            COLS,
+            CELL,
+            MARKER_SIZE_REL,
+            builtins::DICT_4X4_100,
+        ))
+        .expect("тестовая доска")
+    }
+
+    fn unit_square() -> [Point2<f32>; 4] {
+        [
+            Point2::new(0.0, 0.0),
+            Point2::new(1.0, 0.0),
+            Point2::new(1.0, 1.0),
+            Point2::new(0.0, 1.0),
+        ]
+    }
+
+    fn centered_square(center: Point2<f32>, half: f32) -> [Point2<f32>; 4] {
+        [
+            Point2::new(center.x - half, center.y - half),
+            Point2::new(center.x + half, center.y - half),
+            Point2::new(center.x + half, center.y + half),
+            Point2::new(center.x - half, center.y + half),
+        ]
+    }
+
+    /// Аффинная проекция точки доски в кадр: поворот на `quarter_turns * 90°`
+    /// по часовой стрелке (экранные координаты), масштаб и сдвиг.
+    fn project_board_point(
+        board: &CharucoBoard,
+        quarter_turns: usize,
+        scale: f32,
+        offset: Point2<f32>,
+        p: Point2<f32>,
+    ) -> Point2<f32> {
+        let spec = board.spec();
+        let width = spec.cols as f32 * spec.cell_size;
+        let height = spec.rows as f32 * spec.cell_size;
+        let rotated = match quarter_turns % 4 {
+            0 => Point2::new(p.x, p.y),
+            1 => Point2::new(height - p.y, p.x),
+            2 => Point2::new(width - p.x, height - p.y),
+            _ => Point2::new(p.y, width - p.x),
+        };
+        Point2::new(rotated.x * scale + offset.x, rotated.y * scale + offset.y)
+    }
+
+    /// Углы маркера в порядке кадра (TL, TR, BR, BL), как их выдаёт
+    /// `reorder_corners` после нахождения quads.
+    fn projected_marker_corners(
+        board: &CharucoBoard,
+        marker_id: u32,
+        quarter_turns: usize,
+        scale: f32,
+        offset: Point2<f32>,
+    ) -> [Point2<f32>; 4] {
+        let (sx, sy) = board
+            .marker_cell(marker_id as i32)
+            .expect("маркер есть на доске");
+        let spec = board.spec();
+        let half = spec.cell_size * spec.marker_size_rel / 2.0;
+        let cx = (sx as f32 + 0.5) * spec.cell_size;
+        let cy = (sy as f32 + 0.5) * spec.cell_size;
+        let board_corners = [
+            Point2::new(cx - half, cy - half),
+            Point2::new(cx + half, cy - half),
+            Point2::new(cx + half, cy + half),
+            Point2::new(cx - half, cy + half),
+        ];
+        let img = board_corners.map(|p| project_board_point(board, quarter_turns, scale, offset, p));
+        let tl = (0..4)
+            .min_by(|&i, &j| {
+                let si = img[i].x + img[i].y;
+                let sj = img[j].x + img[j].y;
+                si.total_cmp(&sj)
+            })
+            .expect("четыре угла");
+        [
+            img[tl],
+            img[(tl + 1) % 4],
+            img[(tl + 2) % 4],
+            img[(tl + 3) % 4],
+        ]
+    }
+
+    #[test]
+    fn build_marker_homographies_handles_all_four_rotations_6_11() {
+        let board = test_board();
+        let spec = board.spec();
+        let marker_id = 0u32;
+        let (sx, sy) = board
+            .marker_cell(marker_id as i32)
+            .expect("маркер 0 есть на доске");
+        let half = spec.cell_size * spec.marker_size_rel / 2.0;
+        let canonical_tl = Point2::new(
+            (sx as f32 + 0.5) * spec.cell_size - half,
+            (sy as f32 + 0.5) * spec.cell_size - half,
+        );
+
+        let adjacent = marker_adjacent_charuco_corner_ids(&board, marker_id as i32);
+        assert!(!adjacent.is_empty(), "у маркера 0 есть внутренний угол");
+        let corner_id = adjacent[0];
+        let adjacent_xy = board
+            .charuco_object_xy(corner_id as u32)
+            .expect("угол доски");
+        let adjacent_xy = Point2::new(adjacent_xy.x, adjacent_xy.y);
+
+        let scale = 2.0f32;
+        let offset = Point2::new(17.0, 23.0);
+
+        for rotation in 0..4usize {
+            let corners_img =
+                projected_marker_corners(&board, marker_id, rotation, scale, offset);
+            let marker = MarkerDetection::new(
+                marker_id,
+                Coord::new(0, 0),
+                rotation as u8,
+                0,
+                0,
+                unit_square(),
+            )
+            .with_scores(1.0, 1.0)
+            .with_corners_img(corners_img);
+
+            let transforms = build_marker_homographies(&board, &[marker]);
+            let h = transforms
+                .get(&marker_id)
+                .unwrap_or_else(|| panic!("rotation={rotation}: гомография не построена"));
+
+            let expected_tl = project_board_point(&board, rotation, scale, offset, canonical_tl);
+            let err_tl = (h.apply(canonical_tl) - expected_tl).norm();
+            assert!(
+                err_tl < 1e-3,
+                "rotation={rotation}: канонический TL, ошибка {err_tl} px"
+            );
+
+            let expected_corner =
+                project_board_point(&board, rotation, scale, offset, adjacent_xy);
+            let err_corner = (h.apply(adjacent_xy) - expected_corner).norm();
+            assert!(
+                err_corner < 1e-3,
+                "rotation={rotation}: ChArUco-угол, ошибка {err_corner} px"
+            );
+
+            if rotation == 1 || rotation == 3 {
+                let mut transforms_map = HashMap::new();
+                transforms_map.insert(marker_id, *h);
+                let interpolated = interpolate_charuco_corners(&board, &transforms_map, 1);
+                let (_, got) = interpolated
+                    .iter()
+                    .find(|(id, _)| *id == corner_id)
+                    .unwrap_or_else(|| {
+                        panic!("rotation={rotation}: угол не проинтерполирован")
+                    });
+                let err_interp = (*got - expected_corner).norm();
+                assert!(
+                    err_interp < 1e-3,
+                    "rotation={rotation}: интерполяция, ошибка {err_interp} px"
+                );
+            }
+        }
+    }
+
+    fn marker_detection(marker_id: u32, corners_img: [Point2<f32>; 4]) -> MarkerDetection {
+        MarkerDetection::new(
+            marker_id,
+            Coord::new(0, 0),
+            0,
+            0,
+            0,
+            unit_square(),
+        )
+        .with_scores(1.0, 1.0)
+        .with_corners_img(corners_img)
+    }
+
+    fn corners_for_test(c_id: usize, pt: Point2<f32>) -> Vec<(usize, Point2<f32>)> {
+        vec![
+            (c_id, pt),
+            (9999, Point2::new(500.0, 500.0)),
+            (9998, Point2::new(500.0, 600.0)),
+            (9997, Point2::new(600.0, 500.0)),
+        ]
+    }
+
+    fn has_corner(corners: &[(usize, Point2<f32>)], c_id: usize) -> bool {
+        corners.iter().any(|(id, _)| *id == c_id)
+    }
+
+    #[test]
+    fn filter_bad_charuco_corners_ignores_off_board_strangers_6_9() {
+        let board = test_board();
+        let c_id = board
+            .charuco_corner_id_from_board_corner(1, 1)
+            .expect("внутренний угол") as usize;
+        let pt = board.charuco_object_xy(c_id as u32).expect("точка угла");
+        let pt = Point2::new(pt.x, pt.y);
+
+        let parent_ids: Vec<u32> = board
+            .iter_marker_positions()
+            .map(|(id, _)| id)
+            .filter(|&id| {
+                marker_adjacent_charuco_corner_ids(&board, id as i32).contains(&c_id)
+            })
+            .collect();
+        assert!(parent_ids.len() >= 2, "у угла два родительских маркера");
+        let parent_ids = [parent_ids[0], parent_ids[1]];
+
+        let parent_markers: Vec<MarkerDetection> = parent_ids
+            .iter()
+            .map(|&id| {
+                let corners = projected_marker_corners(
+                    &board,
+                    id,
+                    0,
+                    1.0,
+                    Point2::new(0.0, 0.0),
+                );
+                marker_detection(id, corners)
+            })
+            .collect();
+
+        // Чужой off-board маркер прямо у угла — ближе родителей.
+        let off_board_stranger =
+            marker_detection(999, centered_square(Point2::new(pt.x + 1.0, pt.y + 1.0), 3.0));
+        let mut markers = parent_markers.clone();
+        markers.push(off_board_stranger);
+        let mut corners = corners_for_test(c_id, pt);
+        filter_bad_charuco_corners(&board, &mut corners, &markers);
+        assert!(
+            has_corner(&corners, c_id),
+            "off-board маркер не должен удалять валидный угол"
+        );
+
+        // Реальный посторонний маркер доски рядом с тем же углом.
+        let stranger_id = board
+            .iter_marker_positions()
+            .map(|(id, _)| id)
+            .find(|&id| {
+                !parent_ids.contains(&id)
+                    && !marker_adjacent_charuco_corner_ids(&board, id as i32).contains(&c_id)
+            })
+            .expect("маркер доски вне родителей");
+        let real_stranger = marker_detection(
+            stranger_id,
+            centered_square(Point2::new(pt.x + 1.0, pt.y + 1.0), 3.0),
+        );
+        let mut markers = parent_markers;
+        markers.push(real_stranger);
+        let mut corners = corners_for_test(c_id, pt);
+        filter_bad_charuco_corners(&board, &mut corners, &markers);
+        assert!(
+            !has_corner(&corners, c_id),
+            "реальный посторонний маркер доски должен удалять угол"
+        );
+    }
+
+    fn detection_with_quality(
+        id: u32,
+        hamming: u8,
+        border_score: f32,
+        gc_u: i32,
+    ) -> MarkerDetection {
+        MarkerDetection::new(id, Coord::new(gc_u, 0), 0, hamming, 0, unit_square())
+            .with_scores(border_score, border_score)
+    }
+
+    #[test]
+    fn dedup_decoded_markers_keeps_best_across_chunks() {
+        let worse_hamming = detection_with_quality(7, 1, 0.9, 40);
+        let better_hamming = detection_with_quality(7, 0, 0.5, 5);
+        let deduped = dedup_decoded_markers(vec![worse_hamming, better_hamming]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].id, 7);
+        assert_eq!(deduped[0].hamming, 0);
+
+        let lower_border = detection_with_quality(9, 1, 0.80, 2);
+        let higher_border = detection_with_quality(9, 1, 0.95, 70);
+        let deduped = dedup_decoded_markers(vec![lower_border, higher_border]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].id, 9);
+        assert_eq!(deduped[0].hamming, 1);
+        assert!((deduped[0].border_score - 0.95).abs() < 1e-6);
+
+        let first = detection_with_quality(1, 0, 0.9, 0);
+        let second = detection_with_quality(2, 1, 0.8, 1);
+        assert_eq!(dedup_decoded_markers(vec![first, second]).len(), 2);
+    }
 }
