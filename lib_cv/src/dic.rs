@@ -673,6 +673,14 @@ impl IcgnTracker {
         }
         (outcomes, total)
     }
+
+    /// Навсегда закрыть слот трека: 3D-гейт отсеял его, и 2D-измерение
+    /// больше не должно возвращать позицию (12.6).
+    pub fn kill(&mut self, index: usize) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            *slot = Slot::Dead;
+        }
+    }
 }
 
 fn step_slot(
@@ -1094,5 +1102,14 @@ mod tests {
         assert_eq!(next_losses.partial_cameras, 0);
         let valid_next = next_outcomes[0].expect("валидный трек измерен и на втором шаге");
         assert!(valid_next.ok);
+
+        // kill закрывает слот навсегда: следующий шаг его уже не измеряет.
+        tracker.kill(0);
+        let (after_kill, after_kill_losses) = tracker.step(3, &second, &second, &params);
+        assert!(
+            after_kill[0].is_none(),
+            "убитый слот не должен измеряться"
+        );
+        assert_eq!(after_kill_losses.measurements, 0);
     }
 }

@@ -494,8 +494,8 @@ pub fn run_reconstruction(
     let (mut points_3d, binary_mask) =
         triangulate_points_multiple(&undistorted, &calibration_data).map_err(|e| e.to_string())?;
 
-    // Сид i кадра 0 — это трек с id == i, поэтому id проставляем ДО фильтров
-    // облака: иначе связь PLY-вершины с треком потеряется.
+    // Идентификаторы сидов проставляем ДО фильтров облака: по ним находим,
+    // какие сиды выжили после confidence и коридора глубин кадра 0.
     let mut point_idx = 0usize;
     for (seed_idx, &ok) in binary_mask.iter().enumerate() {
         if ok {
@@ -504,9 +504,6 @@ pub fn run_reconstruction(
         }
     }
     debug_assert_eq!(point_idx, points_3d.len());
-
-    // Сырая эпиполярная невязка сидов до гейта — метрика точности §0.
-    let residuals0 = compute_epipolar_residuals(&undistorted, calibration_data);
 
     let current_frame: usize = 0;
     let mut cloud = PointCloud {
@@ -520,6 +517,13 @@ pub fn run_reconstruction(
 
     let before = cloud.points.len();
     filter_point_cloud_by_confidence(&mut cloud, config.params.min_confidence);
+    // Тот же гейт коридора глубин, что и на сэмплах >= 1, иначе кадр 0
+    // стартует с точками, которые поздний гейт всё равно выбросит.
+    filter_point_cloud_by_depth(
+        &mut cloud,
+        config.params.depth_min_mm,
+        config.params.depth_max_mm,
+    );
     info!(
         "Кадр 0: отфильтровано {} точек, оставлено {}",
         before - cloud.points.len(),
@@ -529,10 +533,30 @@ pub fn run_reconstruction(
     if cloud.points.is_empty() {
         return Err(format!(
             "Кадр 0: все {before} триангулированных точек отфильтрованы по confidence \
-             (min_confidence = {}). Прогон дал бы пустые облака.",
+             (min_confidence = {}) или коридору глубин. Прогон дал бы пустые облака.",
             config.params.min_confidence
         ));
     }
+
+    // Выжившие сиды: порядок в cloud.points совпадает с возрастанием seed_idx.
+    let survivor_seed_indices: Vec<usize> = cloud
+        .points
+        .iter()
+        .map(|pt| pt.track_id.expect("track_id проставлен до фильтров"))
+        .collect();
+    // Трек существует только у сида, попавшего в итоговое облако кадра 0;
+    // перенумеровываем id, чтобы track_id = индекс трека.
+    for (new_id, point) in cloud.points.iter_mut().enumerate() {
+        point.track_id = Some(new_id);
+    }
+
+    // Сырая эпиполярная невязка сидов до гейта — метрика точности §0.
+    // Считаем только по выжившим сидам, чтобы метрика соответствовала облаку.
+    let seed_residuals = compute_epipolar_residuals(&undistorted, calibration_data);
+    let residuals0: Vec<f64> = survivor_seed_indices
+        .iter()
+        .map(|&seed_idx| seed_residuals[seed_idx])
+        .collect();
 
     std::fs::create_dir_all(&config.output_dir).map_err(|e| e.to_string())?;
     // 17.5: не смешивать облака прошлых прогонов с новыми.
@@ -567,11 +591,18 @@ pub fn run_reconstruction(
 
     // --- Якорь треков: кадр 0 ---
     let first_gray: Vec<image::GrayImage> = first_frames.iter().map(|f| f.to_luma8()).collect();
-    let mut tracks: Vec<Track> = points_2d_raw[0]
+    let mut tracks: Vec<Track> = survivor_seed_indices
         .iter()
-        .zip(points_2d_raw[1].iter())
         .enumerate()
-        .map(|(i, (p0, p1))| Track::new(i as u64, [*p0, *p1]))
+        .map(|(new_id, &seed_idx)| {
+            Track::new(
+                new_id as u64,
+                [
+                    points_2d_raw[0][seed_idx],
+                    points_2d_raw[1][seed_idx],
+                ],
+            )
+        })
         .collect();
     info!("Сидов на якоре: {}", tracks.len());
 
@@ -654,6 +685,7 @@ pub fn run_reconstruction(
         sample: 0,
         pts_micros: Some(first_pts_micros),
         live_tracks: live_count0,
+        rejected_3d_gate: 0,
         ply_points: ply_points0,
         ply_to_live_ratio: ratio0,
         raw_epipolar_median_px: q0.as_ref().map(|q| q.median),
@@ -676,6 +708,7 @@ pub fn run_reconstruction(
     let mut frame_idx: usize = 1;
     let mut empty_frames: usize = 0;
     let mut skipped_gap: usize = 0;
+    let mut total_rejected_3d_gate: usize = 0;
 
     if duration_seconds.is_finite() && duration_seconds > 0.0 {
         let span = (duration_seconds * 1e6 - offset_ref as f64).max(1.0);
@@ -794,23 +827,21 @@ pub fn run_reconstruction(
             }
         };
 
-        // Длина жизни в сэмплах и последний живой PTS — для метрик §0.
-        for (idx, track) in tracks.iter().enumerate() {
-            if track.state.is_live() {
-                track_live_samples[idx] += 1;
-                track_last_pts[idx] = Some(pts_micros);
-            }
-        }
-
         // Облако строится из живых треков: тождество точки важнее их числа.
-        let live: Vec<(usize, &Track)> = tracks
+        let live_indices: Vec<usize> = tracks
             .iter()
             .enumerate()
             .filter(|(_, t)| t.state.is_live())
+            .map(|(idx, _)| idx)
             .collect();
 
         let raw: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-            .map(|cam| live.iter().map(|&(_, t)| t.current[cam]).collect())
+            .map(|cam| {
+                live_indices
+                    .iter()
+                    .map(|&idx| tracks[idx].current[cam])
+                    .collect()
+            })
             .collect();
         let undistorted: Vec<Vec<Point2<f64>>> = (0..num_cameras)
             .map(|cam| undistort_points(&raw[cam], &calibration_data.cameras[cam]))
@@ -831,8 +862,8 @@ pub fn run_reconstruction(
             triangulate_points_multiple(&undistorted_ok, &calibration_data)
                 .map_err(|e| e.to_string())?;
 
-        // Вершина облака соответствует живому треку из `keep`; id проставляем
-        // ДО фильтров, чтобы `step_dx` и PLY связывались с треком.
+        // Вершина облака соответствует живому треку из `live_indices[keep_idx]`;
+        // id проставляем ДО фильтров, чтобы `step_dx` и PLY связывались с треком.
         debug_assert_eq!(
             binary_mask.iter().filter(|&&ok| ok).count(),
             points_3d.len()
@@ -840,7 +871,7 @@ pub fn run_reconstruction(
         let mut point_idx = 0usize;
         for (&keep_idx, &ok) in keep.iter().zip(binary_mask.iter()) {
             if ok {
-                let track_id = live[keep_idx].1.id;
+                let track_id = tracks[live_indices[keep_idx]].id;
                 points_3d[point_idx].track_id = Some(track_id as usize);
                 point_idx += 1;
             }
@@ -856,13 +887,11 @@ pub fn run_reconstruction(
         filter_point_cloud_by_confidence(&mut cloud, config.params.min_confidence);
         // Коридор глубин держим и на кадрах > 0: эпиполярный гейт ловит только
         // поперечное отклонение, уехавшая вдоль линии точка проходит его молча.
-        if config.params.depth_min_mm > 0.0 || config.params.depth_max_mm > 0.0 {
-            let (lo, hi) = (config.params.depth_min_mm, config.params.depth_max_mm);
-            cloud.points.retain(|p| {
-                let z = p.p.z;
-                (lo <= 0.0 || z >= lo) && (hi <= 0.0 || z <= hi)
-            });
-        }
+        filter_point_cloud_by_depth(
+            &mut cloud,
+            config.params.depth_min_mm,
+            config.params.depth_max_mm,
+        );
 
         // §0: карта валидных 3D-вершин текущего облака для таблицы треков и |ΔX|.
         let mut curr_ply_by_track: HashMap<u64, (Point3<f64>, f32)> =
@@ -882,9 +911,30 @@ pub fn run_reconstruction(
         }
         prev_ply_3d = curr_ply_3d;
 
-        // N18: строки живых треков (вместе с 3D-координатами и confidence)
+        // 12.6: трек, не давший 3D-вершины, закрывается навсегда — иначе он
+        // продолжает жить в 2D и писать строки без измерения.
+        let mut passed_3d: Vec<usize> = Vec::with_capacity(live_indices.len());
+        let mut rejected_3d_step = 0usize;
+        for &idx in &live_indices {
+            if curr_ply_by_track.contains_key(&tracks[idx].id) {
+                track_live_samples[idx] += 1;
+                track_last_pts[idx] = Some(pts_micros);
+                passed_3d.push(idx);
+            } else {
+                tracks[idx].reject();
+                if let TrackerState::Icgn { tracker, .. } = &mut tracker {
+                    tracker.kill(idx);
+                }
+                rejected_3d_step += 1;
+            }
+        }
+        total_rejected_3d_gate += rejected_3d_step;
+        debug_assert_eq!(passed_3d.len(), cloud.points.len());
+
+        // N18: строки живых треков, прошедших 3D-гейт (у каждого есть вершина),
         // пишем и сбрасываем на диск ДО записи PLY.
-        for &(idx, track) in &live {
+        for &idx in &passed_3d {
+            let track = &tracks[idx];
             let pt3 = curr_ply_by_track.get(&track.id).copied();
             match &tracker {
                 TrackerState::Lk { .. } => table_writer
@@ -922,7 +972,7 @@ pub fn run_reconstruction(
         all_raw_epipolar.extend(raw_residuals.iter().map(|&v| v as f32));
         all_step_dx.extend(step_dx.iter().map(|&v| v as f32));
 
-        let live_count = live.len();
+        let live_count = passed_3d.len();
         let ply_points = cloud.points.len();
         let ply_ratio = ply_to_live_ratio(ply_points, live_count);
         all_ply_points.push(ply_points as f32);
@@ -935,6 +985,7 @@ pub fn run_reconstruction(
             sample: frame_idx as u64,
             pts_micros: Some(pts_micros),
             live_tracks: live_count,
+            rejected_3d_gate: rejected_3d_step,
             ply_points,
             ply_to_live_ratio: ply_ratio,
             raw_epipolar_median_px: raw_q.as_ref().map(|q| q.median),
@@ -1005,6 +1056,7 @@ pub fn run_reconstruction(
         duration_sec,
         initial_seeds: tracks.len(),
         final_live_tracks: alive,
+        total_rejected_3d_gate,
         track_length_samples,
         track_length_sec,
         ply_points_per_sample: Quantiles::from_f32(&all_ply_points),
@@ -1051,6 +1103,7 @@ pub fn run_reconstruction(
         tracks.len() - alive,
         table_rows
     );
+    info!("3D-гейт закрыл треков: {total_rejected_3d_gate}");
     if frame_idx <= 1 && skipped_gap > 0 {
         return Err(format!(
             "Ни одного общего сэмпла: все {skipped_gap} целей попали в разрывы времени (N9)"
@@ -1138,6 +1191,22 @@ fn apply_mask<T: Copy>(list: &[T], mask: &[bool]) -> Vec<T> {
         .filter(|(i, _)| mask[*i])
         .map(|(_, p)| *p)
         .collect()
+}
+
+/// Гейт коридора глубин по оси камеры 0, мм (`<= 0` в поле — граница не задана).
+fn filter_point_cloud_by_depth(
+    cloud: &mut PointCloud,
+    depth_min_mm: f64,
+    depth_max_mm: f64,
+) {
+    if depth_min_mm <= 0.0 && depth_max_mm <= 0.0 {
+        return;
+    }
+    cloud.points.retain(|p| {
+        let z = p.p.z;
+        (depth_min_mm <= 0.0 || z >= depth_min_mm)
+            && (depth_max_mm <= 0.0 || z <= depth_max_mm)
+    });
 }
 
 /// Отношение числа вершин PLY к числу живых треков (`0.0`, если треков нет).

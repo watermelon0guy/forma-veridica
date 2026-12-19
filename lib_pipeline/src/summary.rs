@@ -265,6 +265,9 @@ pub struct PerSampleSummary {
     pub sample: u64,
     pub pts_micros: Option<i64>,
     pub live_tracks: usize,
+    /// Сколько живых 2D-треков закрыл 3D-гейт на этом сэмпле (12.6).
+    #[serde(default)]
+    pub rejected_3d_gate: usize,
     pub ply_points: usize,
     pub ply_to_live_ratio: f64,
     pub raw_epipolar_median_px: Option<f64>,
@@ -291,6 +294,9 @@ pub struct ReconstructionSummary {
     pub duration_sec: Option<f64>,
     pub initial_seeds: usize,
     pub final_live_tracks: usize,
+    /// Сколько треков закрыл 3D-гейт за весь прогон (12.6).
+    #[serde(default)]
+    pub total_rejected_3d_gate: usize,
     /// Длина жизни стартового трека в сэмплах.
     pub track_length_samples: Option<Quantiles>,
     /// Длина жизни стартового трека в секундах.
@@ -469,6 +475,7 @@ mod tests {
             duration_sec: Some(0.5),
             initial_seeds: 5,
             final_live_tracks: 2,
+            total_rejected_3d_gate: 2,
             track_length_samples: quantiles.clone(),
             track_length_sec: Quantiles::from_f64(&[0.0, 0.25, 0.5]),
             ply_points_per_sample: Quantiles::from_f32(&[4.0, 3.0, 2.0]),
@@ -482,6 +489,7 @@ mod tests {
                     sample: 0,
                     pts_micros: Some(1_000_000),
                     live_tracks: 5,
+                    rejected_3d_gate: 0,
                     ply_points: 4,
                     ply_to_live_ratio: 0.8,
                     raw_epipolar_median_px: Some(1.0),
@@ -495,6 +503,7 @@ mod tests {
                     sample: 1,
                     pts_micros: Some(1_166_667),
                     live_tracks: 2,
+                    rejected_3d_gate: 2,
                     ply_points: 3,
                     ply_to_live_ratio: 1.5,
                     raw_epipolar_median_px: Some(0.5),
@@ -524,6 +533,7 @@ mod tests {
         assert_eq!(loaded.duration_sec, Some(0.5));
         assert_eq!(loaded.initial_seeds, 5);
         assert_eq!(loaded.final_live_tracks, 2);
+        assert_eq!(loaded.total_rejected_3d_gate, 2);
         assert_eq!(loaded.track_length_samples.as_ref().unwrap().count, 3);
         assert_close(loaded.track_length_sec.as_ref().unwrap().max, 0.5);
         assert_eq!(loaded.ply_points_per_sample.as_ref().unwrap().median, 3.0);
@@ -541,6 +551,8 @@ mod tests {
         assert_eq!(losses_total.error_hist, [0, 0, 1, 2, 3, 4, 0]);
         assert!(loaded.icgn_losses_total.is_none());
         assert_eq!(loaded.per_sample.len(), 2);
+        assert_eq!(loaded.per_sample[0].rejected_3d_gate, 0);
+        assert_eq!(loaded.per_sample[1].rejected_3d_gate, 2);
         assert!(loaded.per_sample[0].losses.is_none());
         assert!(loaded.per_sample[0].icgn_losses.is_none());
         assert_eq!(loaded.per_sample[1].sample, 1);
@@ -575,6 +587,7 @@ mod tests {
             duration_sec: Some(0.25),
             initial_seeds: 4,
             final_live_tracks: 2,
+            total_rejected_3d_gate: 1,
             track_length_samples: Quantiles::from_f64(&[1.0, 2.0]),
             track_length_sec: Quantiles::from_f64(&[0.0, 0.25]),
             ply_points_per_sample: Quantiles::from_f32(&[4.0, 2.0]),
@@ -588,6 +601,7 @@ mod tests {
                     sample: 0,
                     pts_micros: Some(0),
                     live_tracks: 4,
+                    rejected_3d_gate: 0,
                     ply_points: 4,
                     ply_to_live_ratio: 1.0,
                     raw_epipolar_median_px: Some(0.5),
@@ -601,6 +615,7 @@ mod tests {
                     sample: 1,
                     pts_micros: Some(16_667),
                     live_tracks: 2,
+                    rejected_3d_gate: 1,
                     ply_points: 2,
                     ply_to_live_ratio: 1.0,
                     raw_epipolar_median_px: Some(0.4),
@@ -623,6 +638,9 @@ mod tests {
         let loaded = ReconstructionSummary::load_yaml(&path).expect("load");
 
         assert_eq!(loaded.tracker, "icgn");
+        assert_eq!(loaded.total_rejected_3d_gate, 1);
+        assert_eq!(loaded.per_sample[0].rejected_3d_gate, 0);
+        assert_eq!(loaded.per_sample[1].rejected_3d_gate, 1);
         assert!(loaded.losses_total.is_none());
         let total = loaded
             .icgn_losses_total

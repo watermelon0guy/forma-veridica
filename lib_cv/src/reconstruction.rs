@@ -89,7 +89,27 @@ pub fn epipolar_distance(f: &Matrix3<f64>, p0: &Point2<f64>, p1: &Point2<f64>) -
     let l = f * x0;
     let numerator = x1.dot(&l).abs();
     let denominator = (l[0] * l[0] + l[1] * l[1]).sqrt();
+    if denominator < 1e-12 {
+        return f64::INFINITY;
+    }
     numerator / denominator
+}
+
+/// Симметричная ошибка Sampson: общий знаменатель для обеих эпиполярных
+/// линий пары, поэтому не зависит от того, какую камеру считаем опорной.
+pub fn sampson_distance(f: &Matrix3<f64>, p0: &Point2<f64>, p1: &Point2<f64>) -> f64 {
+    let x0 = Vector3::new(p0.x, p0.y, 1.0);
+    let x1 = Vector3::new(p1.x, p1.y, 1.0);
+    let fx0 = f * x0;
+    let ftx1 = f.transpose() * x1;
+    let denom_sq = fx0[0] * fx0[0]
+        + fx0[1] * fx0[1]
+        + ftx1[0] * ftx1[0]
+        + ftx1[1] * ftx1[1];
+    if denom_sq < 1e-24 {
+        return f64::INFINITY;
+    }
+    x1.dot(&fx0).abs() / denom_sq.sqrt()
 }
 
 /// Фильтрует соответствия по эпиполярному ограничению.
@@ -127,7 +147,7 @@ pub fn compute_epipolar_residuals(
     let f = compute_fundamental_matrix(export);
     let num_points = points_2d[0].len();
     (0..num_points)
-        .map(|i| epipolar_distance(&f, &points_2d[0][i], &points_2d[1][i]))
+        .map(|i| sampson_distance(&f, &points_2d[0][i], &points_2d[1][i]))
         .collect()
 }
 
@@ -197,6 +217,9 @@ pub fn triangulate_points_multiple(
     }
 
     let num_points = points_2d[0].len();
+    if !points_2d.iter().all(|pts| pts.len() == num_points) {
+        return Err("Списки 2D-точек разных камер имеют разную длину".into());
+    }
     trace!("Количество точек для триангуляции: {}", num_points);
 
     let projections = build_projection_matrices(camera_params);
@@ -520,9 +543,14 @@ pub fn add_color_to_point_cloud(
     let rgb = ref_image.to_rgb8();
     let (w, h) = rgb.dimensions();
 
-    for (i, point) in cloud.points.iter_mut().enumerate() {
-        let x = points_2d_cam0[i].x as u32;
-        let y = points_2d_cam0[i].y as u32;
+    for (point, p2d) in cloud.points.iter_mut().zip(points_2d_cam0.iter()) {
+        // Отрицательная координата раньше saturating-кастом превращалась в 0
+        // и брала цвет пикселя (0, 0) (13.7).
+        if !p2d.x.is_finite() || !p2d.y.is_finite() || p2d.x < 0.0 || p2d.y < 0.0 {
+            continue;
+        }
+        let x = p2d.x.floor() as u32;
+        let y = p2d.y.floor() as u32;
         if x < w && y < h {
             let pixel = rgb.get_pixel(x, y);
             point.color = Some((pixel[0], pixel[1], pixel[2]));
@@ -744,16 +772,18 @@ impl PointGrid {
         }
     }
 
-    /// Обойти точки в окрестности 3×3: полоса шире ячейки, поэтому соседние
-    /// ячейки тоже нужно смотреть.
-    fn neighbours(&self, p: &Point2<f64>, mut visit: impl FnMut(u32)) {
+    /// Обойти точки в радиусе `radius_px` от запроса. Радиус в ячейках
+    /// считается от `cell`, поэтому широкую полосу (шире ячейки) обходим
+    /// без дыр между шагами трекинга (N20).
+    fn neighbours_within(&self, p: &Point2<f64>, radius_px: f64, mut visit: impl FnMut(u32)) {
         let Some(index) = Self::index_of(p, self.nx, self.ny, self.cell) else {
             return;
         };
+        let r_cells = (radius_px / self.cell).ceil().max(1.0) as i64;
         let cx = index % self.nx;
         let cy = index / self.nx;
-        for dy in -1i64..=1 {
-            for dx in -1i64..=1 {
+        for dy in -r_cells..=r_cells {
+            for dx in -r_cells..=r_cells {
                 let x = cx as i64 + dx;
                 let y = cy as i64 + dy;
                 if x < 0 || y < 0 || x >= self.nx as i64 || y >= self.ny as i64 {
@@ -795,6 +825,118 @@ fn segment_through_rect(
     }
 }
 
+/// Отрезок эпиполярной линии в кадре: `anchor + s·dir`, `s ∈ [s_lo, s_hi]`.
+struct EpipolarSegment {
+    anchor: Point2<f64>,
+    dir: nalgebra::Vector2<f64>,
+    s_lo: f64,
+    s_hi: f64,
+}
+
+impl EpipolarSegment {
+    /// Урезать отрезок коридором глубин: его концы проецируются в две точки
+    /// на линии, остаётся только участок между их параметрами `s`.
+    fn trim_to_depth_endpoints(&mut self, endpoints: Option<(Point2<f64>, Point2<f64>)>) {
+        if let Some((a, b)) = endpoints {
+            let sa = (a - self.anchor).dot(&self.dir);
+            let sb = (b - self.anchor).dot(&self.dir);
+            self.s_lo = self.s_lo.max(sa.min(sb));
+            self.s_hi = self.s_hi.min(sa.max(sb));
+        }
+    }
+}
+
+/// Построить отрезок эпиполярной линии `l` внутри кадра `width × height`.
+/// Начало отсчёта `s` — точка на линии, ближайшая к центру кадра.
+fn epipolar_line_segment(l: &Vector3<f64>, width: f64, height: f64) -> Option<EpipolarSegment> {
+    let norm = (l[0] * l[0] + l[1] * l[1]).sqrt();
+    if norm < 1e-12 {
+        return None;
+    }
+    let dir = nalgebra::Vector2::new(-l[1] / norm, l[0] / norm);
+    let centre = Point2::new(width * 0.5, height * 0.5);
+    // Точка на линии, ближайшая к центру кадра — начало отсчёта s.
+    let signed = (l[0] * centre.x + l[1] * centre.y + l[2]) / norm;
+    let anchor = Point2::new(
+        centre.x - l[0] / norm * signed,
+        centre.y - l[1] / norm * signed,
+    );
+    let (s_lo, s_hi) = segment_through_rect(&anchor, &dir, width, height)?;
+    Some(EpipolarSegment {
+        anchor,
+        dir,
+        s_lo,
+        s_hi,
+    })
+}
+
+/// Итог обхода эпиполярной линии для одного запроса.
+struct LineWalk {
+    /// (индекс кандидата, стоимость дескриптора, в полосе).
+    best: Option<(usize, f32, bool)>,
+    second: f32,
+    truncated: bool,
+}
+
+/// Пройти шагами вдоль отрезка эпиполярной линии и опросить сетку кандидатов.
+/// `eval` отсекает кандидатов по геометрии и возвращает
+/// `Some((стоимость, в_полосе))`; дедупликация по `marks` — здесь.
+fn walk_epipolar_line(
+    segment: &EpipolarSegment,
+    grid: &PointGrid,
+    marks: &mut [u32],
+    generation: u32,
+    search_radius_px: f64,
+    mut eval: impl FnMut(usize) -> Option<(f32, bool)>,
+) -> LineWalk {
+    let mut best: Option<(usize, f32, bool)> = None;
+    let mut second = f32::INFINITY;
+    let mut examined = 0usize;
+    let mut steps = 0usize;
+    let mut s = segment.s_lo;
+    while s <= segment.s_hi
+        && examined < MAX_CANDIDATES_PER_QUERY
+        && steps < MAX_STEPS_PER_QUERY
+    {
+        steps += 1;
+        let probe = Point2::new(
+            segment.anchor.x + segment.dir.x * s,
+            segment.anchor.y + segment.dir.y * s,
+        );
+        grid.neighbours_within(&probe, search_radius_px, |idx| {
+            let idx = idx as usize;
+            if marks[idx] == generation {
+                return;
+            }
+            marks[idx] = generation;
+            let Some((cost, in_band)) = eval(idx) else {
+                return;
+            };
+            // В счётчик идут только геометрически допустимые кандидаты:
+            // иначе предел обрезал бы линию раньше, чем закончится она.
+            examined += 1;
+            match best {
+                Some((_, best_cost, _)) if cost < best_cost => {
+                    second = second.min(best_cost);
+                    best = Some((idx, cost, in_band));
+                }
+                _ => {
+                    second = second.min(cost);
+                    if best.is_none() {
+                        best = Some((idx, cost, in_band));
+                    }
+                }
+            }
+        });
+        s += GRID_STEP;
+    }
+    LineWalk {
+        best,
+        second,
+        truncated: steps >= MAX_STEPS_PER_QUERY,
+    }
+}
+
 /// Параметры воронки матчинга.
 #[derive(Debug, Clone, Copy)]
 pub struct MatchOptions {
@@ -829,6 +971,7 @@ impl MatchOptions {
 struct DepthCheck {
     k0: nalgebra::Matrix3<f64>,
     k0_inv: nalgebra::Matrix3<f64>,
+    k1: nalgebra::Matrix3<f64>,
     k1_inv: nalgebra::Matrix3<f64>,
     r: nalgebra::Matrix3<f64>,
     /// Трансляция T_C1_C0: x_cam1 = R·x_cam0 + t.
@@ -844,7 +987,8 @@ impl DepthCheck {
         }
         let k0 = export.cameras[i0].intrinsics.k_matrix();
         let k0_inv = k0.try_inverse()?;
-        let k1_inv = export.cameras[i1].intrinsics.k_matrix().try_inverse()?;
+        let k1 = export.cameras[i1].intrinsics.k_matrix();
+        let k1_inv = k1.try_inverse()?;
         // T_C1_C0: x_cam1 = R · x_cam0 + t
         let t_c1_c0 = &export.cam_se3_rig[i1] * export.cam_se3_rig[i0].inverse();
         let r = t_c1_c0.rotation.to_rotation_matrix().into_inner();
@@ -853,6 +997,7 @@ impl DepthCheck {
         Some(Self {
             k0,
             k0_inv,
+            k1,
             t_c1_c0: t,
             k1_inv,
             r,
@@ -894,6 +1039,43 @@ impl DepthCheck {
         ))
     }
 
+    /// Две проекции в камеру `i1`, ограничивающие коридор глубин по оси
+    /// камеры 0: та же глубина `Z = depth`, но луч теперь идёт из `p0` (11.4).
+    fn depth_endpoints_in_cam1(
+        &self,
+        p0: &Point2<f64>,
+        depth_min: f64,
+        depth_max: f64,
+    ) -> Option<(Point2<f64>, Point2<f64>)> {
+        let x0_norm = self.k0_inv * Vector3::new(p0.x, p0.y, 1.0);
+        let mut out = [(0.0f64, 0.0f64); 2];
+        let mut count = 0usize;
+        for depth in [depth_min, depth_max] {
+            if depth <= 0.0 {
+                continue;
+            }
+            if x0_norm.z.abs() < 1e-12 {
+                continue;
+            }
+            // Точка в системе камеры 0 на глубине Z = depth по её оси.
+            let p_cam0 = x0_norm * (depth / x0_norm.z);
+            let p_cam1 = self.r * p_cam0 + self.t_c1_c0;
+            if p_cam1.z <= 1e-12 {
+                continue;
+            }
+            let projected = self.k1 * (p_cam1 / p_cam1.z);
+            out[count] = (projected.x, projected.y);
+            count += 1;
+        }
+        if count < 2 {
+            return None;
+        }
+        Some((
+            Point2::new(out[0].0, out[0].1),
+            Point2::new(out[1].0, out[1].1),
+        ))
+    }
+
     /// Глубина по паре соответствий: середина общего перпендикуляра двух лучей,
     /// Z в системе первой камеры (в тех же единицах, что и трансляция рига).
     fn depth(&self, p0: &Point2<f64>, p1: &Point2<f64>) -> Option<f64> {
@@ -923,6 +1105,117 @@ impl DepthCheck {
         }
         Some(point.z)
     }
+}
+
+/// Неизменный контекст пары камер для взаимной проверки матчей (11.4).
+struct PairMatchView<'a> {
+    f: &'a Matrix3<f64>,
+    /// Неискажённые ключевые точки: [0] — камера 0, [1] — вторая камера.
+    kps: [&'a [Point2<f64>]; 2],
+    /// Дескрипторы в том же порядке, что и `kps`.
+    descriptors: [&'a [Vec<f32>]; 2],
+    depth_check: Option<&'a DepthCheck>,
+    band: f64,
+    wide_band: f64,
+    search_radius_px: f64,
+    depth_min_mm: f64,
+    depth_max_mm: f64,
+    ratio: f32,
+}
+
+/// Итог обратного прохода взаимной проверки.
+struct MutualPassResult {
+    matches: Vec<FeatureMatch>,
+    non_mutual: usize,
+    truncated: usize,
+    cand_band: usize,
+    cand_depth: usize,
+}
+
+/// Обратный проход камера 0 → вторая камера: для каждого прямого матча `m`
+/// ищем вдоль эпиполярной линии камеры `i1` лучших по дескриптору и требуем,
+/// чтобы лучшим оказался именно `m.cam_idx`, он был в полосе и проходил
+/// Lowe-ratio. Иначе пара отвергается как односторонняя.
+fn mutual_pass(
+    view: &PairMatchView<'_>,
+    forward: Vec<FeatureMatch>,
+    width: f64,
+    height: f64,
+) -> MutualPassResult {
+    let grid = PointGrid::new(view.kps[1], width, height, GRID_CELL);
+    let mut marks = vec![0u32; view.kps[1].len()];
+    let mut generation = 0u32;
+    let mut result = MutualPassResult {
+        matches: Vec::with_capacity(forward.len()),
+        non_mutual: 0,
+        truncated: 0,
+        cand_band: 0,
+        cand_depth: 0,
+    };
+
+    for m in forward {
+        generation += 1;
+        let p0 = view.kps[0][m.ref_idx];
+        // Эпиполярная линия в камере i1: F·x0.
+        let l1 = view.f * Vector3::new(p0.x, p0.y, 1.0);
+        let Some(mut segment) = epipolar_line_segment(&l1, width, height) else {
+            result.non_mutual += 1;
+            continue;
+        };
+        let endpoints = view.depth_check.and_then(|check| {
+            check.depth_endpoints_in_cam1(&p0, view.depth_min_mm, view.depth_max_mm)
+        });
+        segment.trim_to_depth_endpoints(endpoints);
+        if segment.s_lo > segment.s_hi {
+            result.non_mutual += 1;
+            continue;
+        }
+
+        let query_desc = &view.descriptors[0][m.ref_idx];
+        let walk = walk_epipolar_line(
+            &segment,
+            &grid,
+            &mut marks,
+            generation,
+            view.search_radius_px,
+            |idx| {
+                let q1 = view.kps[1][idx];
+                let sampson = sampson_distance(view.f, &p0, &q1);
+                if sampson > view.wide_band {
+                    result.cand_band += 1;
+                    return None;
+                }
+                if let Some(check) = view.depth_check {
+                    let Some(depth) = check.depth(&p0, &q1) else {
+                        result.cand_depth += 1;
+                        return None;
+                    };
+                    let too_near = view.depth_min_mm > 0.0 && depth < view.depth_min_mm;
+                    let too_far = view.depth_max_mm > 0.0 && depth > view.depth_max_mm;
+                    if too_near || too_far {
+                        result.cand_depth += 1;
+                        return None;
+                    }
+                }
+                let cost = descriptor_sq_distance(query_desc, &view.descriptors[1][idx]);
+                Some((cost, sampson <= view.band))
+            },
+        );
+        if walk.truncated {
+            result.truncated += 1;
+        }
+        let accepted = match walk.best {
+            Some((idx, cost, true)) if idx == m.cam_idx => cost < view.ratio * walk.second,
+            _ => false,
+        };
+        if accepted {
+            result.matches.push(m);
+        } else {
+            result.non_mutual += 1;
+        }
+    }
+
+    result
 }
 
 const SEED_DEDUP_RADIUS_PX: f32 = 0.5;
@@ -1033,6 +1326,12 @@ pub fn match_with_epipolar_constraint(
 
     let width = images[0].width() as f64;
     let height = images[0].height() as f64;
+    let band = epipolar_threshold_px;
+    let wide_band = band * 3.0;
+    // Обход сетки должен покрывать всю широкую полосу по Sampson:
+    // при равных камерах допуск по линии до √2·wide_band, плюс полшага вдоль линии (N20).
+    let perp_bound = wide_band * std::f64::consts::SQRT_2;
+    let search_radius_px = (perp_bound * perp_bound + (0.5 * GRID_STEP).powi(2)).sqrt();
 
     let mut all_matches: Vec<Vec<FeatureMatch>> = Vec::with_capacity(num_cameras - 1);
 
@@ -1046,12 +1345,10 @@ pub fn match_with_epipolar_constraint(
         // Порядок операций: СНАЧАЛА геометрия (полоса + коридор), ПОТОМ дескриптор.
         // Раньше дескриптор решал первым, и в пул из 64 соседей попадало лишь
         // 3.3% пар, лежащих у линии: истинная пара отбрасывалась до проверки.
-        let band = epipolar_threshold_px;
-        let wide_band = band * 3.0;
-        let grid = PointGrid::new(&undistorted_kps[0], width, height, GRID_CELL);
-        let mut marks = vec![0u32; undistorted_kps[0].len()];
-        let mut generation = 0u32;
-        let mut cam_matches: Vec<FeatureMatch> = Vec::new();
+        let grid0 = PointGrid::new(&undistorted_kps[0], width, height, GRID_CELL);
+        let mut marks0 = vec![0u32; undistorted_kps[0].len()];
+        let mut generation0 = 0u32;
+        let mut forward_matches: Vec<FeatureMatch> = Vec::new();
         // Кандидаты (единицы — пары точка×кандидат).
         let mut cand_band = 0usize;
         let mut cand_depth = 0usize;
@@ -1061,45 +1358,39 @@ pub fn match_with_epipolar_constraint(
         let mut q_ratio = 0usize;
         let mut q_truncated = 0usize;
 
+        let view = PairMatchView {
+            f: &f,
+            kps: [
+                undistorted_kps[0].as_slice(),
+                undistorted_kps[cam_i].as_slice(),
+            ],
+            descriptors: [all_descriptors[0].as_slice(), cam_descriptors.as_slice()],
+            depth_check: depth_check.as_ref(),
+            band,
+            wide_band,
+            search_radius_px,
+            depth_min_mm: options.depth_min_mm,
+            depth_max_mm: options.depth_max_mm,
+            ratio: ratio_threshold,
+        };
+
         for (cam_idx, desc) in cam_descriptors.iter().enumerate() {
-            generation += 1;
+            generation0 += 1;
             let p1 = undistorted_kps[cam_i][cam_idx];
             // Эпиполярная линия в камере 0: Fᵀ·x1.
-            let l = f.transpose() * nalgebra::Vector3::new(p1.x, p1.y, 1.0);
-            let norm = (l[0] * l[0] + l[1] * l[1]).sqrt();
-            if norm < 1e-12 {
-                q_empty += 1;
-                continue;
-            }
-            let dir = nalgebra::Vector2::new(-l[1] / norm, l[0] / norm);
-            let centre = Point2::new(width * 0.5, height * 0.5);
-            // Точка на линии, ближайшая к центру кадра — начало отсчёта s.
-            let signed = (l[0] * centre.x + l[1] * centre.y + l[2]) / norm;
-            let anchor = Point2::new(
-                centre.x - l[0] / norm * signed,
-                centre.y - l[1] / norm * signed,
-            );
-            let Some((mut s_lo, mut s_hi)) = segment_through_rect(&anchor, &dir, width, height)
-            else {
+            let l = f.transpose() * Vector3::new(p1.x, p1.y, 1.0);
+            let Some(mut segment) = epipolar_line_segment(&l, width, height) else {
                 q_empty += 1;
                 continue;
             };
             // Коридор глубин урезает линию до участка, где вообще может быть объект.
             // Если задана только одна граница, отрезок не урезаем: сама граница
             // проверяется по каждому кандидату ниже.
-            if options.depth_enabled() {
-                if let Some(check) = &depth_check {
-                    if let Some((a, b)) =
-                        check.depth_endpoints(&p1, options.depth_min_mm, options.depth_max_mm)
-                    {
-                        let sa = (a - anchor).dot(&dir);
-                        let sb = (b - anchor).dot(&dir);
-                        s_lo = s_lo.max(sa.min(sb));
-                        s_hi = s_hi.min(sa.max(sb));
-                    }
-                }
-            }
-            if s_lo > s_hi {
+            let endpoints = depth_check.as_ref().and_then(|check| {
+                check.depth_endpoints(&p1, options.depth_min_mm, options.depth_max_mm)
+            });
+            segment.trim_to_depth_endpoints(endpoints);
+            if segment.s_lo > segment.s_hi {
                 q_empty += 1;
                 continue;
             }
@@ -1107,78 +1398,48 @@ pub fn match_with_epipolar_constraint(
             // Два лучших кандидата по дескриптору среди геометрически валидных,
             // с пометкой «в полосе». Это и есть Lowe-тест в классическом виде:
             // лучший должен быть в полосе и заметно лучше второго.
-            let mut best: Option<(usize, f32, bool)> = None;
-            let mut second = f32::INFINITY;
-            let mut examined = 0usize;
-            let mut steps = 0usize;
-            let mut s = s_lo;
-            while s <= s_hi && examined < MAX_CANDIDATES_PER_QUERY && steps < MAX_STEPS_PER_QUERY {
-                steps += 1;
-                let probe = Point2::new(anchor.x + dir.x * s, anchor.y + dir.y * s);
-                grid.neighbours(&probe, |idx| {
-                    let idx = idx as usize;
-                    if marks[idx] == generation {
-                        return;
-                    }
-                    marks[idx] = generation;
+            let walk = walk_epipolar_line(
+                &segment,
+                &grid0,
+                &mut marks0,
+                generation0,
+                search_radius_px,
+                |idx| {
                     let q = undistorted_kps[0][idx];
-                    let distance_to_line =
-                        ((l[0] * q.x + l[1] * q.y + l[2]) / norm).abs();
-                    if distance_to_line > wide_band {
+                    let sampson = sampson_distance(&f, &q, &p1);
+                    if sampson > wide_band {
                         cand_band += 1;
-                        return;
+                        return None;
                     }
                     if let Some(check) = &depth_check {
-                        match check.depth(&q, &p1) {
-                            Some(depth) => {
-                                let too_near = options.depth_min_mm > 0.0 && depth < options.depth_min_mm;
-                                let too_far =
-                                    options.depth_max_mm > 0.0 && depth > options.depth_max_mm;
-                                if too_near || too_far {
-                                    cand_depth += 1;
-                                    return;
-                                }
-                            }
-                            None => {
-                                cand_depth += 1;
-                                return;
-                            }
+                        let Some(depth) = check.depth(&q, &p1) else {
+                            cand_depth += 1;
+                            return None;
+                        };
+                        let too_near = options.depth_min_mm > 0.0 && depth < options.depth_min_mm;
+                        let too_far = options.depth_max_mm > 0.0 && depth > options.depth_max_mm;
+                        if too_near || too_far {
+                            cand_depth += 1;
+                            return None;
                         }
                     }
-                    // В счётчик идут только геометрически допустимые кандидаты:
-                    // иначе предел обрезал бы линию раньше, чем закончится она.
-                    examined += 1;
                     let cost = descriptor_sq_distance(desc, &all_descriptors[0][idx]);
-                    let in_band = distance_to_line <= band;
-                    match best {
-                        Some((_, best_cost, _)) if cost < best_cost => {
-                            second = second.min(best_cost);
-                            best = Some((idx, cost, in_band));
-                        }
-                        _ => {
-                            second = second.min(cost);
-                            if best.is_none() {
-                                best = Some((idx, cost, in_band));
-                            }
-                        }
-                    }
-                });
-                s += GRID_STEP;
-            }
-
-            if steps >= MAX_STEPS_PER_QUERY {
+                    Some((cost, sampson <= band))
+                },
+            );
+            if walk.truncated {
                 q_truncated += 1;
             }
-            match best {
+            match walk.best {
                 None => q_empty += 1,
                 // Лучший кандидат вне полосы — это заведомо не та точка.
                 Some((_, _, false)) => q_empty += 1,
                 Some((ref_idx, distance, true)) => {
-                    if second.is_infinite() {
+                    if walk.second.is_infinite() {
                         q_only_single += 1;
                     }
-                    if distance < ratio_threshold * second {
-                        cam_matches.push(FeatureMatch {
+                    if distance < ratio_threshold * walk.second {
+                        forward_matches.push(FeatureMatch {
                             ref_idx,
                             cam_idx,
                             distance,
@@ -1189,6 +1450,17 @@ pub fn match_with_epipolar_constraint(
                 }
             }
         }
+
+        // Взаимная (2-way) проверка: прямой проход мог принять одностороннюю
+        // пару, у которой в обратную сторону лучший кандидат — другой (11.4).
+        let w1 = images[cam_i].width() as f64;
+        let h1 = images[cam_i].height() as f64;
+        let mutual = mutual_pass(&view, forward_matches, w1, h1);
+        let mut cam_matches = mutual.matches;
+        let q_non_mutual = mutual.non_mutual;
+        let q_rev_truncated = mutual.truncated;
+        cand_band += mutual.cand_band;
+        cand_depth += mutual.cand_depth;
 
         // Один-к-одному: на точку камеры 0 могло претендовать несколько
         // запросов РАЗНЫХ камер; оставляем лучшую по дескриптору.
@@ -1210,7 +1482,7 @@ pub fn match_with_epipolar_constraint(
         let dup_pos = before_pos_dedup - cam_matches.len();
 
         debug!(
-            "Камера 0 → {cam_i}: {} пар из {} запросов (убрано дублей по позиции: {dup_pos}); запросы: пусто {q_empty}, ratio {q_ratio}, без второго кандидата (singleton) {q_only_single}, обрезано лимитом {q_truncated}; кандидаты: вне широкой полосы {cand_band}, вне коридора {cand_depth}",
+            "Камера 0 → {cam_i}: {} пар из {} запросов (убрано дублей по позиции: {dup_pos}); запросы: пусто {q_empty}, ratio {q_ratio}, без второго кандидата (singleton) {q_only_single}, обрезано лимитом {q_truncated}; взаимная проверка отсеяла {q_non_mutual}, обратных обрезано {q_rev_truncated}; кандидаты: вне широкой полосы {cand_band}, вне коридора {cand_depth}",
             cam_matches.len(),
             cam_descriptors.len()
         );
@@ -1369,11 +1641,141 @@ per_cam_reproj_errors: [0.0, 0.0]
         assert_eq!(filtered[1], vec![p1_good]);
         assert_eq!(residuals.len(), 2, "невязки должны быть по всем парам");
         assert!(residuals[0].abs() < 1e-9, "невязка {0}", residuals[0]);
+        // Sampson делит поперечный сдвиг на √2 при равных fx и fy:
+        // 25 / √2 ≈ 17.68 px > 15.0, поэтому пара по-прежнему отсеяна.
+        let expected = 25.0 / 2.0_f64.sqrt();
         assert!(
-            (residuals[1] - 25.0).abs() < 1e-6,
-            "невязка {0}",
-            residuals[1]
+            (residuals[1] - expected).abs() < 1e-6,
+            "невязка {0}, ожидалось {expected}",
+            residuals[1],
         );
+    }
+
+    #[test]
+    fn sampson_distance_is_symmetric_and_zero_on_exact_correspondence() {
+        let export = synthetic_export(0.5);
+        let f = compute_fundamental_matrix(&export);
+        let p0 = pixel(0.0, 0.0, 2.0);
+        let p1 = pixel(-0.5, 0.0, 2.0);
+
+        let exact = sampson_distance(&f, &p0, &p1);
+        assert!(exact.abs() < 1e-9, "точное соответствие дало {exact}");
+
+        let p1_off = Point2::new(p1.x, p1.y + 25.0);
+        let forward = sampson_distance(&f, &p0, &p1_off);
+        let backward = sampson_distance(&f.transpose(), &p1_off, &p0);
+        assert!(
+            (forward - backward).abs() < 1e-9,
+            "Sampson не симметричен: {forward} != {backward}"
+        );
+        assert!(
+            (forward - 25.0 / 2.0_f64.sqrt()).abs() < 1e-6,
+            "ошибка Sampson {forward}"
+        );
+    }
+
+    #[test]
+    fn point_grid_covers_full_wide_band_n20() {
+        // Ячейка и шаг 8 px, старая окрестность 3×3 гарантировала только 8 px.
+        // Точка на 8.8 px от пробы лежит уже в ячейке через две от пробы.
+        let probe = Point2::new(15.9, 4.0);
+        let target = Point2::new(probe.x + 8.8, probe.y);
+        let grid = PointGrid::new(&[target], 200.0, 200.0, 8.0);
+        let radius = (9.0f64 * 9.0 + (0.5 * GRID_STEP).powi(2)).sqrt();
+        let mut found = Vec::new();
+        grid.neighbours_within(&probe, radius, |idx| found.push(idx));
+        assert_eq!(
+            found,
+            vec![0],
+            "точка на 8.8 px должна попадать в 5×5 обход широкой полосы"
+        );
+    }
+
+    #[test]
+    fn mutual_check_rejects_one_way_false_match() {
+        let export = synthetic_export(0.5);
+        let f = compute_fundamental_matrix(&export);
+        // a в камере 0; в камере 1 две точки на её эпиполярной линии:
+        // b_true — истинный сосед (близкий дескриптор), b — ложный.
+        let a = pixel(0.0, 0.0, 2.0);
+        let b_true = pixel(-0.5, 0.0, 2.0);
+        let b = pixel(-0.4, 0.0, 2.0);
+        let kps0 = vec![a];
+        let kps1 = vec![b_true, b];
+        let desc0 = vec![vec![0.0f32; 128]];
+        let desc1 = vec![vec![1.0f32; 128], vec![10.0f32; 128]];
+        let band = 3.0;
+        let wide_band = band * 3.0;
+        let view = PairMatchView {
+            f: &f,
+            kps: [kps0.as_slice(), kps1.as_slice()],
+            descriptors: [desc0.as_slice(), desc1.as_slice()],
+            depth_check: None,
+            band,
+            wide_band,
+            search_radius_px: (wide_band * wide_band + (0.5 * GRID_STEP).powi(2)).sqrt(),
+            depth_min_mm: 0.0,
+            depth_max_mm: 0.0,
+            ratio: 0.5625,
+        };
+        // Прямой проход: b выбрал a (односторонняя ложная пара), b_true — тоже.
+        let forward = vec![
+            FeatureMatch {
+                ref_idx: 0,
+                cam_idx: 0,
+                distance: 128.0,
+            },
+            FeatureMatch {
+                ref_idx: 0,
+                cam_idx: 1,
+                distance: 12_800.0,
+            },
+        ];
+        let result = mutual_pass(&view, forward, 1280.0, 800.0);
+        assert_eq!(result.matches.len(), 1, "должна остаться только истинная пара");
+        assert_eq!(result.matches[0].cam_idx, 0);
+        assert_eq!(result.non_mutual, 1);
+    }
+
+    #[test]
+    fn triangulate_rejects_mismatched_point_list_lengths_13_5() {
+        let export = synthetic_export(0.5);
+        let p0 = pixel(0.0, 0.0, 2.0);
+        let p1 = pixel(-0.5, 0.0, 2.0);
+        let err = triangulate_points_multiple(&[vec![p0], vec![p1, p1]], &export)
+            .expect_err("разные длины должны быть ошибкой, а не паникой");
+        assert_eq!(
+            err.to_string(),
+            "Списки 2D-точек разных камер имеют разную длину"
+        );
+    }
+
+    #[test]
+    fn add_color_skips_negative_and_oob_coords_13_7() {
+        let mut rgb = image::RgbImage::new(2, 2);
+        rgb.put_pixel(0, 0, image::Rgb([10, 20, 30]));
+        rgb.put_pixel(1, 1, image::Rgb([40, 50, 60]));
+        let img = image::DynamicImage::ImageRgb8(rgb);
+        let mut cloud = PointCloud {
+            points: vec![
+                PointContainer::new(Point3::new(0.0, 0.0, 1.0), 1.0),
+                PointContainer::new(Point3::new(0.0, 0.0, 1.0), 1.0),
+                PointContainer::new(Point3::new(0.0, 0.0, 1.0), 1.0),
+                PointContainer::new(Point3::new(0.0, 0.0, 1.0), 1.0),
+            ],
+            timestamp: 0,
+        };
+        let points_2d = vec![
+            Point2::new(-0.5, 0.5), // раньше saturating-каст давал пиксель (0, 0)
+            Point2::new(0.5, -0.5),
+            Point2::new(5.0, 5.0),
+            Point2::new(1.2, 1.7),
+        ];
+        add_color_to_point_cloud(&mut cloud, &points_2d, &img);
+        assert_eq!(cloud.points[0].color, None, "отрицательный x");
+        assert_eq!(cloud.points[1].color, None, "отрицательный y");
+        assert_eq!(cloud.points[2].color, None, "за границей кадра");
+        assert_eq!(cloud.points[3].color, Some((40, 50, 60)));
     }
 
     #[test]
