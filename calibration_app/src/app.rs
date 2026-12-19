@@ -14,13 +14,11 @@ use eframe::{
     egui::{Context, TextureHandle, TextureOptions},
 };
 use image::load_from_memory;
+use lib_cv::calibration::CalibrationBundle;
 use lib_pipeline::config::CalibrationConfig;
 use lib_pipeline::runner::run_calibration;
 use lib_ui::utils::dynamic_image_to_color_image;
-use vision_calibration::{
-    core::{NoMeta, RigView},
-    rig_extrinsics::RigExtrinsicsExport,
-};
+use vision_calibration::core::{NoMeta, RigView};
 
 use crate::ui::render_content;
 use crate::ui::align_videos_screen::TargetPreview;
@@ -40,9 +38,9 @@ pub(crate) struct CalibrationApp {
     pub(crate) draw_charuco_results: bool,
 
     pub(crate) calibration_progress: Arc<Mutex<CalibrationProgress>>,
-    pub(crate) calibration_result_rx: Option<mpsc::Receiver<Result<RigExtrinsicsExport, String>>>,
+    pub(crate) calibration_result_rx: Option<mpsc::Receiver<Result<CalibrationBundle, String>>>,
     pub(crate) calibration_thread: Option<std::thread::JoinHandle<()>>,
-    pub(crate) calibration_result: Option<RigExtrinsicsExport>,
+    pub(crate) calibration_result: Option<CalibrationBundle>,
     pub(crate) calibration_error: Option<String>,
     pub(crate) advanced_params_open: bool,
 }

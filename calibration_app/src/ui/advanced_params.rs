@@ -118,6 +118,13 @@ pub fn dataset_params_ui(params: &mut DatasetParams, ui: &mut Ui) {
                 &mut params.min_cameras_per_frame,
                 2..=8,
             );
+            drag_f32(
+                ui,
+                "Мин. смещение доски между видами (px)",
+                "Вид, в котором доска сдвинулась меньше этого порога, отбрасывается как статичный дубль; 0 отключает фильтр",
+                &mut params.min_board_motion_px,
+                0.0..=50.0,
+            );
         });
 }
 

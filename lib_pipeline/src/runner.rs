@@ -1,5 +1,8 @@
 use lib_cv::calibration::{
-    calibrate_camera, calibrate_multiple_with_inrinsics, record_calibration_sample,
+    CalibrationBundle, CalibratedCameraMeta, CalibrationMetadata, HoldoutSummary,
+    board_motion_px, calibrate_camera, calibrate_multiple_with_inrinsics,
+    detect_target_correspondences, evaluate_board_metrology, evaluate_calibration_quality,
+    evaluate_holdout_rig, record_detected_views,
 };
 use lib_cv::dic::{DicImage, IcgnLosses, IcgnTracker};
 use lib_cv::reconstruction::{
@@ -16,6 +19,7 @@ use log::{debug, info, warn};
 use nalgebra::{Point2, Point3};
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use vision_calibration::core::{CorrespondenceView, NoMeta, RigView};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
@@ -221,11 +225,12 @@ fn log_skew_stats(skews: &mut [i64]) {
 }
 
 /// Полный прогон калибровки по конфигу: чтение видео, детекция ChArUco,
-/// покамерная калибровка интринсиков и финальная калибровка рига.
+/// покамерная калибровка интринсиков, финальная калибровка рига и отчёт о
+/// качестве с метаданными.
 pub fn run_calibration(
     config: &CalibrationConfig,
     on_progress: &mut dyn FnMut(f32),
-) -> Result<RigExtrinsicsExport, String> {
+) -> Result<CalibrationBundle, String> {
     // GUI зовёт раннер напрямую, минуя load_yaml, поэтому проверяем здесь же.
     config
         .validate()
@@ -239,11 +244,15 @@ pub fn run_calibration(
         return Err("frame_step должен быть больше нуля".into());
     }
     let target = config.build_target()?;
+    let (square_size_mm, target_summary) = calibration_target_info(config);
 
     let mut img_rigs: Vec<RigView<NoMeta>> = Vec::new();
     // это набор обнаруженных точек на каждой камере ОТДЕЛЬНО
     // они не сопоставлены между собой в отличии от img_rigs
     let mut correspondence_views: Vec<Vec<Option<CorrespondenceView>>> = Vec::new();
+    // Для каждого rig-вида — индекс соответствующего correspondence-кадра.
+    // Нужен, чтобы выкинуть holdout-виды из train-интринсиков (4.2).
+    let mut rig_corr_indices: Vec<usize> = Vec::new();
 
     let mut video_players: Vec<VideoPlayer> = Vec::new();
     for camera in &config.cameras {
@@ -298,8 +307,11 @@ pub fn run_calibration(
 
     let mut sample_idx: usize = 0;
     let mut skipped_gap: usize = 0;
+    let mut skipped_static: usize = 0;
     let mut skews: Vec<i64> = Vec::new();
     let mut last_ref_pts: Option<i64> = None;
+    let mut last_admitted_per_cam: Vec<Option<CorrespondenceView>> =
+        vec![None; config.cameras.len()];
     loop {
         match next_sample(&mut video_players, &plan)? {
             SampleOutcome::EndOfStream => break,
@@ -324,14 +336,52 @@ pub fn run_calibration(
                         .unwrap_or(0.0);
                     on_progress((done / span).clamp(0.0, 1.0) as f32);
                 }
-                record_calibration_sample(
-                    &mut img_rigs,
-                    &mut correspondence_views,
-                    &cams_imgs,
-                    &target,
-                    &config.detection,
-                    &config.dataset,
-                );
+                // N6: одна детекция на камеру на кадр. Результат раскладывается
+                // в датасеты только после фильтра статики (4.4).
+                let detected: Vec<Option<CorrespondenceView>> = cams_imgs
+                    .iter()
+                    .map(|img| detect_target_correspondences(&target, img, &config.detection))
+                    .collect();
+                // Для фильтра статики берём только валидные наблюдения (>= min_corners_per_view),
+                // обновляя последнюю принятую позу по каждой принятой камере отдельно,
+                // чтобы однокамерная статика не просачивалась в интринсики.
+                let valid_detected: Vec<Option<CorrespondenceView>> = detected
+                    .iter()
+                    .map(|view| {
+                        view.as_ref()
+                            .filter(|v| v.len() >= config.dataset.min_corners_per_view)
+                            .cloned()
+                    })
+                    .collect();
+                let any_valid = valid_detected.iter().any(|view| view.is_some());
+                let too_static = any_valid
+                    && config.dataset.min_board_motion_px > 0.0
+                    && board_motion_px(&last_admitted_per_cam, &valid_detected)
+                        < config.dataset.min_board_motion_px;
+                if too_static {
+                    skipped_static += 1;
+                    debug!(
+                        "Пропуск сэмпла: доска статична (смещение меньше {:.2} px)",
+                        config.dataset.min_board_motion_px
+                    );
+                } else {
+                    let corr_idx = correspondence_views.len();
+                    let rigs_before = img_rigs.len();
+                    record_detected_views(
+                        &mut img_rigs,
+                        &mut correspondence_views,
+                        detected,
+                        &config.dataset,
+                    );
+                    if img_rigs.len() > rigs_before {
+                        rig_corr_indices.push(corr_idx);
+                    }
+                    for (slot, valid) in last_admitted_per_cam.iter_mut().zip(valid_detected) {
+                        if valid.is_some() {
+                            *slot = valid;
+                        }
+                    }
+                }
                 sample_idx += 1;
             }
         }
@@ -349,10 +399,10 @@ pub fn run_calibration(
     let calib_processed_span = last_ref_pts
         .map(|last| ((last - offset_ref).max(0)) as f64 / 1e6)
         .unwrap_or(0.0);
-    let _calib_tails =
+    let calib_tails =
         log_dropped_tails("Калибровка", &calib_durations, &calib_offsets, calib_processed_span);
     info!(
-        "Калибровка: обработано {sample_idx} полных сэмплов (пропущено по гэпам: {skipped_gap})"
+        "Калибровка: обработано {sample_idx} полных сэмплов (пропущено по гэпам: {skipped_gap}, статичных: {skipped_static})"
     );
 
     if sample_idx == 0 {
@@ -362,6 +412,7 @@ pub fn run_calibration(
     // Транспонируем [frame][cam] -> [cam][frame]
     let num_cameras = config.cameras.len();
     let mut cameras_intrinsics = Vec::new();
+    let mut camera_views: Vec<Vec<CorrespondenceView>> = Vec::with_capacity(num_cameras);
     for cam_idx in 0..num_cameras {
         let ccv: Vec<CorrespondenceView> = correspondence_views
             .iter()
@@ -372,21 +423,197 @@ pub fn run_calibration(
                 "Для камеры {cam_idx} нет данных: все обнаружения пусты"
             ));
         }
-        let intrinsic = match calibrate_camera(ccv, &config.solver) {
+        let intrinsic = match calibrate_camera(ccv.clone(), &config.solver) {
             Ok(it) => it,
             Err(err) => return Err(format!("Ошибка калибровки для камеры {cam_idx}: {err}")),
         };
+        camera_views.push(ccv);
         cameras_intrinsics.push(intrinsic);
     }
 
-    calibrate_multiple_with_inrinsics(img_rigs, cameras_intrinsics).map_err(|e| e.to_string())
+    // 4.2: детерминированный holdout-сплит. Каждый 5-й rig-вид откладывается;
+    // из train-интринсиков выбрасываются соответствующие per-camera кадры.
+    let mut holdout_summary: Option<HoldoutSummary> = None;
+    let mut holdout_rig_views: Vec<RigView<NoMeta>> = Vec::new();
+    if img_rigs.len() >= 15 {
+        let mut train_rigs: Vec<RigView<NoMeta>> = Vec::new();
+        let mut holdout_corr_indices: Vec<usize> = Vec::new();
+        for (rig_idx, rig) in img_rigs.iter().enumerate() {
+            if rig_idx % 5 == 4 {
+                holdout_rig_views.push(rig.clone());
+                if let Some(&corr_idx) = rig_corr_indices.get(rig_idx) {
+                    holdout_corr_indices.push(corr_idx);
+                }
+            } else {
+                train_rigs.push(rig.clone());
+            }
+        }
+        let train_corr_indices: Vec<usize> = (0..correspondence_views.len())
+            .filter(|idx| !holdout_corr_indices.contains(idx))
+            .collect();
+        match calibrate_split_export(
+            train_rigs.clone(),
+            &correspondence_views,
+            &train_corr_indices,
+            config,
+        ) {
+            Ok(train_export) => {
+                holdout_summary = evaluate_holdout_rig(
+                    &train_export,
+                    &holdout_rig_views,
+                    train_rigs.len(),
+                );
+                if holdout_summary.is_none() {
+                    warn!("Holdout: не удалось оценить репроекцию на отложенных видах");
+                }
+            }
+            Err(e) => {
+                warn!("Holdout: train-калибровка не удалась, holdout пропущен: {e}");
+            }
+        }
+    }
+
+    let export = calibrate_multiple_with_inrinsics(img_rigs.clone(), cameras_intrinsics)
+        .map_err(|e| e.to_string())?;
+
+    let (metrology_views, metrology_from_holdout) = if holdout_rig_views.len() >= 5 {
+        (holdout_rig_views.as_slice(), true)
+    } else {
+        (img_rigs.as_slice(), false)
+    };
+    let metrology =
+        evaluate_board_metrology(&export, metrology_views, square_size_mm, metrology_from_holdout);
+
+    let created_unix_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let metadata = CalibrationMetadata {
+        created_unix_sec,
+        target_summary,
+        square_size_mm,
+        frame_step: config.frame_step,
+        cameras: config
+            .cameras
+            .iter()
+            .enumerate()
+            .map(|(index, camera)| {
+                let (width, height) = video_players[index].size();
+                CalibratedCameraMeta {
+                    index,
+                    video_name: camera
+                        .video_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    width,
+                    height,
+                    fps: video_players[index].nominal_fps(),
+                    start_time_in_seconds: camera.start_time_in_seconds,
+                }
+            })
+            .collect(),
+    };
+
+    let quality = evaluate_calibration_quality(
+        &export,
+        &img_rigs,
+        &camera_views,
+        Some(&metadata),
+        sample_idx,
+        skipped_gap,
+        skipped_static,
+        calib_tails,
+        holdout_summary,
+        metrology,
+    );
+    info!(
+        "Итог калибровки: {} (видов рига: {}, статичных пропущено: {}, rig p95: {} px, holdout p95: {} px)",
+        quality.status.label_ru(),
+        quality.rig_views_used,
+        quality.samples_skipped_static,
+        quality
+            .rig_reproj
+            .as_ref()
+            .map(|r| format!("{:.3}", r.p95))
+            .unwrap_or_else(|| "н/д".to_owned()),
+        quality
+            .holdout
+            .as_ref()
+            .and_then(|h| h.reproj.as_ref())
+            .map(|r| format!("{:.3}", r.p95))
+            .unwrap_or_else(|| "н/д".to_owned()),
+    );
+
+    Ok(CalibrationBundle {
+        export,
+        metadata: Some(metadata),
+        quality: Some(quality),
+    })
+}
+
+/// Название мишени для метаданных и номинальный шаг доски, мм.
+fn calibration_target_info(config: &CalibrationConfig) -> (f64, String) {
+    if let Some(spec) = &config.charuco_board {
+        (
+            spec.square_size_mm,
+            format!(
+                "ChArUco {}x{}, square={} mm, {}",
+                spec.rows,
+                spec.cols,
+                spec.square_size_mm,
+                spec.dictionary.name()
+            ),
+        )
+    } else if let Some(spec) = &config.chessboard {
+        (
+            spec.square_size_mm,
+            format!(
+                "Chessboard {}x{}, square={} mm",
+                spec.inner_rows, spec.inner_cols, spec.square_size_mm
+            ),
+        )
+    } else {
+        (0.0, "неизвестная мишень".to_owned())
+    }
+}
+
+/// Калибровка train-сплита: свои интринсики по train-кадрам и rig-экспорт.
+fn calibrate_split_export(
+    rig_views: Vec<RigView<NoMeta>>,
+    correspondence_views: &[Vec<Option<CorrespondenceView>>],
+    frame_indices: &[usize],
+    config: &CalibrationConfig,
+) -> Result<RigExtrinsicsExport, String> {
+    let num_cameras = config.cameras.len();
+    let mut intrinsics = Vec::with_capacity(num_cameras);
+    for cam_idx in 0..num_cameras {
+        let ccv: Vec<CorrespondenceView> = frame_indices
+            .iter()
+            .filter_map(|&frame_idx| {
+                correspondence_views
+                    .get(frame_idx)
+                    .and_then(|frame| frame.get(cam_idx))
+                    .and_then(|view| view.clone())
+            })
+            .collect();
+        if ccv.is_empty() {
+            return Err(format!("для камеры {cam_idx} в train-сплите нет данных"));
+        }
+        let intrinsic = calibrate_camera(ccv, &config.solver)
+            .map_err(|e| format!("камера {cam_idx}: {e}"))?;
+        intrinsics.push(intrinsic);
+    }
+    calibrate_multiple_with_inrinsics(rig_views, intrinsics).map_err(|e| e.to_string())
 }
 
 pub fn run_reconstruction(
     config: &ReconstructionConfig,
-    calibration_data: &RigExtrinsicsExport,
+    calibration: &CalibrationBundle,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), String> {
+    let calibration_data = &calibration.export;
     // GUI зовёт раннер напрямую, минуя load_yaml: без этого NaN в пороге
     // молча выключил бы эпиполярный гейт.
     config
@@ -419,6 +646,11 @@ pub fn run_reconstruction(
 
     // 16.1/16.2: порядок камер, identity и совпадение разрешения.
     check_camera_inputs(&players, config.cameras.iter().map(|c| c.video_path.clone()))?;
+    // 16.1: рядом логируем имена видео калибровки и реконструкции по камерам.
+    log_camera_order(calibration, &config.cameras);
+    // 16.2: жёсткая сверка разрешения видео с паспортом калибровки.
+    let video_sizes: Vec<(u32, u32)> = players.iter().map(|player| player.size()).collect();
+    check_calibration_resolution(calibration, &video_sizes)?;
 
     // Офсеты применяются через временную сетку ниже; здесь только проверяем
     // их допустимость (кадр 0 берётся уже по сетке).
@@ -494,18 +726,41 @@ pub fn run_reconstruction(
         depth_max_mm: config.params.depth_max_mm,
     };
     let (all_matches, all_keypoints) =
-        match_with_epipolar_constraint(&first_frames, &calibration_data, &match_options);
+        match_with_epipolar_constraint(&first_frames, calibration_data, &match_options);
 
     let filtered_matches = min_visible_match_set(&all_matches, all_keypoints[0].len());
 
-    // 17.4: пустой матчинг — это отказ, а не «успешная пустая реконструкция».
-    if filtered_matches.is_empty() {
-        return Err(format!(
+    // 17.4 + 16.1: пустой матчинг — это отказ, а не «успешная пустая реконструкция».
+    // `min_visible_match_set` возвращает по одному списку на целевую камеру,
+    // поэтому число пар — длина внутреннего списка, а не внешнего вектора.
+    let matched_pairs = filtered_matches.first().map_or(0, Vec::len);
+    if matched_pairs == 0 {
+        let swapped_pairs = if first_frames.len() >= 2 {
+            let swapped_frames = vec![first_frames[1].clone(), first_frames[0].clone()];
+            let (swapped_matches, swapped_keypoints) =
+                match_with_epipolar_constraint(&swapped_frames, calibration_data, &match_options);
+            let ref_keypoints = swapped_keypoints
+                .first()
+                .map(|keypoints| keypoints.len())
+                .unwrap_or(0);
+            min_visible_match_set(&swapped_matches, ref_keypoints)
+                .first()
+                .map_or(0, Vec::len)
+        } else {
+            0
+        };
+        let mut message = format!(
             "Кадр 0: ни одной пары не прошло матчинг/эпиполярный гейт (SIFT слева {}, справа {}). \
              Проверьте калибровку, порядок камер и разрешение.",
             all_keypoints[0].len(),
             all_keypoints.get(1).map(|k| k.len()).unwrap_or(0)
-        ));
+        );
+        if swapped_pairs > 0 {
+            message.push_str(&format!(
+                " Возможно, камеры перепутаны местами: при обратном порядке найдено {swapped_pairs} пар!"
+            ));
+        }
+        return Err(message);
     }
 
     let points_2d_raw = gather_points_2d_from_matches(&filtered_matches, &all_keypoints);
@@ -519,7 +774,7 @@ pub fn run_reconstruction(
     }
 
     let (mut points_3d, binary_mask) =
-        triangulate_points_multiple(&undistorted, &calibration_data).map_err(|e| e.to_string())?;
+        triangulate_points_multiple(&undistorted, calibration_data).map_err(|e| e.to_string())?;
 
     // Идентификаторы сидов проставляем ДО фильтров облака: по ним находим,
     // какие сиды выжили после confidence и коридора глубин кадра 0.
@@ -896,7 +1151,7 @@ pub fn run_reconstruction(
             .collect();
 
         let (mut points_3d, binary_mask) =
-            triangulate_points_multiple(&undistorted_ok, &calibration_data)
+            triangulate_points_multiple(&undistorted_ok, calibration_data)
                 .map_err(|e| e.to_string())?;
 
         // Вершина облака соответствует живому треку из `live_indices[keep_idx]`;
@@ -1230,6 +1485,56 @@ fn check_camera_inputs(
     Ok(())
 }
 
+/// 16.2: сверка разрешения видео с паспортом калибровки.
+///
+/// Если метаданных калибровки нет (старый файл), проверка пропускается.
+fn check_calibration_resolution(
+    calibration: &CalibrationBundle,
+    video_sizes: &[(u32, u32)],
+) -> Result<(), String> {
+    let Some(metadata) = &calibration.metadata else {
+        return Ok(());
+    };
+    if metadata.cameras.len() != video_sizes.len() {
+        return Err(format!(
+            "В метаданных калибровки {} камер, а видео для реконструкции {} — число камер не совпадает",
+            metadata.cameras.len(),
+            video_sizes.len()
+        ));
+    }
+    for (index, (meta, &(width, height))) in
+        metadata.cameras.iter().zip(video_sizes.iter()).enumerate()
+    {
+        if (width, height) != (meta.width, meta.height) {
+            return Err(format!(
+                "Камера {index}: разрешение видео {width}x{height} не совпадает с разрешением калибровки {}x{} (16.2)",
+                meta.width, meta.height
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 16.1: рядом логируем имена видео калибровки и реконструкции по камерам.
+fn log_camera_order(calibration: &CalibrationBundle, cameras: &[crate::config::CameraConfig]) {
+    for (index, camera) in cameras.iter().enumerate() {
+        let reconstruction_name = camera
+            .video_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let calibration_name = calibration
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.cameras.get(index))
+            .map(|camera_meta| camera_meta.video_name.as_str())
+            .unwrap_or("нет данных");
+        info!(
+            "Камера {index}: реконструкция «{reconstruction_name}», калибровка «{calibration_name}»"
+        );
+    }
+}
+
 /// Удаляет облака прошлых прогонов (`frame_NNNN.ply`) в каталоге результатов (17.5).
 fn clear_previous_clouds(dir: &Path) -> std::io::Result<usize> {
     let mut removed = 0;
@@ -1331,7 +1636,78 @@ fn log_dropped_tails(
 #[cfg(test)]
 mod tests {
     use super::clear_previous_clouds;
-    use super::{SamplePlan, pair_target, skew_accepted};
+    use super::{SamplePlan, check_calibration_resolution, pair_target, skew_accepted};
+    use lib_cv::calibration::{
+        CalibratedCameraMeta, CalibrationBundle, CalibrationMetadata,
+    };
+    use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
+
+    fn minimal_export() -> RigExtrinsicsExport {
+        let yaml = r#"kind: rig_extrinsics
+schema_version: 1
+cameras:
+  - projection: {type: pinhole}
+    distortion: {type: brown_conrady5, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}
+    sensor: {type: identity}
+    intrinsics: {fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 400.0}
+  - projection: {type: pinhole}
+    distortion: {type: brown_conrady5, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}
+    sensor: {type: identity}
+    intrinsics: {fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 400.0}
+cam_se3_rig:
+  - rotation: [0.0, 0.0, 0.0, 1.0]
+    translation: [0.0, 0.0, 0.0]
+  - rotation: [0.0, 0.0, 0.0, 1.0]
+    translation: [-100.0, 0.0, 0.0]
+rig_se3_target: []
+mean_reproj_error: 0.0
+per_cam_reproj_errors: [0.0, 0.0]
+"#;
+        serde_yml::from_str(yaml).expect("минимальный экспорт")
+    }
+
+    fn calibration_bundle(width: u32, height: u32) -> CalibrationBundle {
+        let camera_meta = |index: usize| CalibratedCameraMeta {
+            index,
+            video_name: format!("calib_cam{index}.avi"),
+            width,
+            height,
+            fps: 30.0,
+            start_time_in_seconds: 0.0,
+        };
+        CalibrationBundle {
+            export: minimal_export(),
+            metadata: Some(CalibrationMetadata {
+                created_unix_sec: 0,
+                target_summary: "ChArUco 11x8, square=20 mm, DICT_6X6_100".to_owned(),
+                square_size_mm: 20.0,
+                frame_step: 5,
+                cameras: vec![camera_meta(0), camera_meta(1)],
+            }),
+            quality: None,
+        }
+    }
+
+    /// 16.2: разрешение видео должно совпадать с паспортом калибровки.
+    #[test]
+    fn resolution_check_rejects_mismatch_with_calibration_metadata_16_2() {
+        let calibration = calibration_bundle(1280, 800);
+        assert!(
+            check_calibration_resolution(&calibration, &[(1280, 800), (1280, 800)]).is_ok(),
+            "совпадающие разрешения должны проходить"
+        );
+        let err = check_calibration_resolution(&calibration, &[(640, 480), (1280, 800)])
+            .expect_err("несовпадение разрешения должно отклоняться");
+        assert!(err.contains("640x480"), "нет разрешения видео: {err}");
+        assert!(err.contains("1280x800"), "нет разрешения калибровки: {err}");
+
+        let mut without_metadata = calibration;
+        without_metadata.metadata = None;
+        assert!(
+            check_calibration_resolution(&without_metadata, &[(640, 480), (1280, 800)]).is_ok(),
+            "старый файл без метаданных не должен проверяться по разрешению"
+        );
+    }
 
     /// 17.5: чистим только облака прошлых прогонов, посторонние файлы не трогаем.
     #[test]

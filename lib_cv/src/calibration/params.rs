@@ -54,6 +54,16 @@ pub struct DatasetParams {
     /// Минимальное число камер с валидной детекцией, чтобы кадр попал
     /// в rig-датасет.
     pub min_cameras_per_frame: usize,
+    /// Минимальное смещение доски между соседними принятыми видами, px (4.4).
+    ///
+    /// Вид, в котором доска сдвинулась меньше этого порога, отбрасывается как
+    /// статичный дубль (8.2+8.3). `0.0` отключает фильтр.
+    #[serde(default = "default_min_board_motion_px")]
+    pub min_board_motion_px: f32,
+}
+
+fn default_min_board_motion_px() -> f32 {
+    4.0
 }
 
 impl Default for DatasetParams {
@@ -61,6 +71,7 @@ impl Default for DatasetParams {
         Self {
             min_corners_per_view: 8,
             min_cameras_per_frame: 2,
+            min_board_motion_px: default_min_board_motion_px(),
         }
     }
 }

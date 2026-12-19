@@ -6,7 +6,7 @@ mod model;
 mod ui;
 
 use clap::{Parser, Subcommand};
-use lib_cv::calibration::load_calibration_from_yaml;
+use lib_cv::calibration::load_calibration_bundle;
 use lib_pipeline::config::ReconstructionConfig;
 
 /// CLI часть для headless запуска
@@ -71,9 +71,9 @@ fn run_cli(config_path: PathBuf, output_dir: PathBuf) -> Result<(), Box<dyn std:
         }
     };
 
-    let calibration_data = load_calibration_from_yaml(&config.calibration_path)?;
+    let calibration = load_calibration_bundle(&config.calibration_path)?;
 
-    let _ = lib_pipeline::runner::run_reconstruction(&config, &calibration_data, &mut on_progress)
+    lib_pipeline::runner::run_reconstruction(&config, &calibration, &mut on_progress)
         .map_err(|e| format!("Ошибка реконструкции: {}", e))?;
     println!(
         "Реконструкция закончена и данные сохранены по пути:\n{}",

@@ -36,8 +36,15 @@ use crate::calibration::charuco::{
 pub mod charuco;
 pub mod chessboard;
 pub mod params;
+pub mod report;
 
 pub use params::{DatasetParams, DetectionParams, SolverParams};
+pub use report::{
+    CalibrationBundle, CalibrationMetadata, CalibrationQualityReport, CalibratedCameraMeta,
+    CameraQualitySummary, HoldoutSummary, MetrologySummary, QualityCheck, QualityStatus,
+    ReprojSummary, board_motion_px, evaluate_board_metrology, evaluate_calibration_quality,
+    evaluate_holdout_rig,
+};
 
 /// Калибровочная мишень, поддерживаемая пайплайном.
 #[derive(Debug, Clone)]
@@ -692,6 +699,23 @@ pub fn save_calibration_to_yaml(
     Ok(())
 }
 
+/// Сохраняет полный артефакт калибровки (экспорт + метаданные + отчёт о качестве).
+///
+/// Диагностика компактизируется так же, как в `save_calibration_to_yaml`:
+/// огромные списки остатков и манифест изображений не нужны реконструкции и
+/// могут превысить лимит последовательности `serde_yml`.
+pub fn save_calibration_bundle(
+    path: &Path,
+    bundle: &CalibrationBundle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut compact = bundle.clone();
+    compact.export.diagnostics.per_feature_residuals = Default::default();
+    compact.export.diagnostics.image_manifest = None;
+    let yaml = serde_yml::to_string(&compact)?;
+    std::fs::write(path, yaml)?;
+    Ok(())
+}
+
 /// Проверяет, что все камеры экспорта используют модель pinhole без наклона
 /// сенсора (16.3): реконструкция строит `K [R|t]` и не поддерживает Scheimpflug
 /// или иные модели проекции.
@@ -716,11 +740,42 @@ pub fn validate_pinhole_export(export: &RigExtrinsicsExport) -> Result<(), Strin
 pub fn load_calibration_from_yaml(
     path: &Path,
 ) -> Result<RigExtrinsicsExport, Box<dyn std::error::Error>> {
+    load_calibration_bundle(path).map(|bundle| bundle.export)
+}
+
+/// Загружает либо полный `CalibrationBundle`, либо старый голый
+/// `RigExtrinsicsExport` (оборачивая его в bundle без метаданных и качества).
+///
+/// Перед десериализацией из YAML удаляются поля `per_feature_residuals`
+/// (внутри `export.diagnostics` и на верхнем уровне старого формата), чтобы
+/// старые файлы с огромными списками остатков не ломали `serde_yml`.
+pub fn load_calibration_bundle(
+    path: &Path,
+) -> Result<CalibrationBundle, Box<dyn std::error::Error>> {
     let yaml = std::fs::read_to_string(path)?;
-    let compact_yaml = remove_top_level_yaml_field(&yaml, "per_feature_residuals");
-    let export: RigExtrinsicsExport = serde_yml::from_str(&compact_yaml)?;
-    validate_pinhole_export(&export)?;
-    Ok(export)
+    if yaml_has_top_level_field(&yaml, "export") {
+        let bundle: CalibrationBundle = serde_yml::from_str(&yaml)?;
+        validate_pinhole_export(&bundle.export)?;
+        Ok(bundle)
+    } else {
+        let compact_yaml = remove_top_level_yaml_field(&yaml, "per_feature_residuals");
+        let export: RigExtrinsicsExport = serde_yml::from_str(&compact_yaml)?;
+        validate_pinhole_export(&export)?;
+        Ok(CalibrationBundle {
+            export,
+            metadata: None,
+            quality: None,
+        })
+    }
+}
+
+/// Есть ли поле с указанным именем на верхнем уровне YAML-документа.
+fn yaml_has_top_level_field(yaml: &str, field: &str) -> bool {
+    let key = format!("{field}:");
+    yaml.lines().any(|line| {
+        let content = line.trim_end_matches('\r');
+        !content.starts_with([' ', '\t']) && content.trim_end().starts_with(&key)
+    })
 }
 
 fn remove_top_level_yaml_field(yaml: &str, field: &str) -> String {
@@ -869,6 +924,7 @@ mod n6_tests {
         let dataset = DatasetParams {
             min_corners_per_view: 4,
             min_cameras_per_frame: 2,
+            ..DatasetParams::default()
         };
         let mut rigs: Vec<RigView<NoMeta>> = Vec::new();
         let mut views: Vec<Vec<Option<CorrespondenceView>>> = Vec::new();

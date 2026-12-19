@@ -6,7 +6,7 @@ use std::{
 mod app;
 mod ui;
 use clap::{Parser, Subcommand};
-use lib_cv::calibration::save_calibration_to_yaml;
+use lib_cv::calibration::save_calibration_bundle;
 use lib_pipeline::config::CalibrationConfig;
 
 /// CLI часть для headless запуска
@@ -64,9 +64,12 @@ fn run_cli(config_path: PathBuf, output_path: PathBuf) -> Result<(), Box<dyn std
         }
     };
 
-    let calibration_data = lib_pipeline::runner::run_calibration(&config, &mut on_progress)
+    let calibration = lib_pipeline::runner::run_calibration(&config, &mut on_progress)
         .map_err(|e| format!("Ошибка калибровки: {}", e))?;
-    save_calibration_to_yaml(&config.output_path, &calibration_data)
+    if let Some(quality) = &calibration.quality {
+        println!("{}", quality.format_cli_summary());
+    }
+    save_calibration_bundle(&config.output_path, &calibration)
         .map_err(|e| format!("Ошибка сохранения калибровки: {}", e))?;
     println!(
         "Калибровка закончена и сохранена по пути:\n{}",

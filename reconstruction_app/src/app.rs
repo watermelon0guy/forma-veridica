@@ -1,18 +1,18 @@
 use eframe::App;
 use eframe::egui::{TextureHandle, TextureOptions};
+use lib_cv::calibration::CalibrationBundle;
 use lib_cv::video::VideoPlayer;
 use lib_pipeline::config::ReconstructionConfig;
 use lib_pipeline::runner::run_reconstruction;
 use lib_ui::utils::dynamic_image_to_color_image;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
 use crate::ui::render_content;
 
 pub(crate) struct ReconstructionApp {
     pub reconstruction_config: ReconstructionConfig,
-    pub calibration_data: Option<Arc<RigExtrinsicsExport>>,
+    pub calibration_data: Option<Arc<CalibrationBundle>>,
     pub state: PipelineState,
     pub pipeline_thread: Option<std::thread::JoinHandle<()>>,
     pub pipeline_result_rx: Option<mpsc::Receiver<Result<(), String>>>,
@@ -79,10 +79,9 @@ impl ReconstructionApp {
     }
 
     pub(crate) fn num_cameras(&self) -> Option<usize> {
-        match &self.calibration_data {
-            Some(cd) => Some(cd.cameras.len()),
-            None => None,
-        }
+        self.calibration_data
+            .as_ref()
+            .map(|cd| cd.export.cameras.len())
     }
 
     pub(crate) fn init_videos(&mut self, ctx: &eframe::egui::Context) -> Result<(), String> {

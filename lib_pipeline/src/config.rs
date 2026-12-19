@@ -192,6 +192,12 @@ impl CalibrationConfig {
             return Err("min_cameras_per_frame должен быть не меньше 2".to_owned());
         }
 
+        if !self.dataset.min_board_motion_px.is_finite()
+            || self.dataset.min_board_motion_px < 0.0
+        {
+            return Err("min_board_motion_px должен быть неотрицательным числом".to_owned());
+        }
+
         if self.solver.max_reproj_error <= 0.0 {
             return Err("max_reproj_error должен быть больше нуля".to_owned());
         }
@@ -637,6 +643,27 @@ frame_step: 5
             err.to_string().contains("refine_window_px"),
             "ожидалась ошибка N17, получено: {err}"
         );
+    }
+
+    #[test]
+    fn validates_min_board_motion_px_with_default_and_zero_disable() {
+        let mut config = load_from_yaml("board_motion_default", &charuco_yaml(5))
+            .expect("валидный конфиг");
+        assert_eq!(config.dataset.min_board_motion_px, 4.0);
+
+        config.dataset.min_board_motion_px = 0.0;
+        config.validate().expect("0 отключает фильтр");
+
+        for bad in [-0.1, f32::NAN, f32::INFINITY] {
+            config.dataset.min_board_motion_px = bad;
+            let err = config
+                .validate()
+                .expect_err("некорректный min_board_motion_px должен отклоняться");
+            assert!(
+                err.contains("min_board_motion_px"),
+                "ожидалась ошибка min_board_motion_px, получено: {err}"
+            );
+        }
     }
 
     fn load_reconstruction_from_yaml(
