@@ -5,23 +5,24 @@ use calib_targets::{
     aruco::MarkerDetection,
     charuco::{CharucoBoard, CharucoCorner, CharucoDetection, CharucoParams},
     core::GridAlignment,
-    detect::detect_charuco_best,
+    detect::{detect_charuco_best, gray_view},
 };
 use image::GrayImage;
 use log::{debug, info, trace, warn};
 use nalgebra::{Point2, Point3};
 use vision_calibration::{
+    common::RigIntrinsicsManualInit,
     core::{
-        BrownConrady5, CorrespondenceView, FxFyCxCySkew, NoMeta, PlanarDataset, RigView,
-        RigViewObs, View,
+        CameraParams, CorrespondenceView, DistortionParams, FxFyCxCy, NoMeta, PlanarDataset,
+        RigView, RigViewObs, View,
     },
-    planar_intrinsics::{self, FilterOptions, PlanarIntrinsicsExport},
     optim::RobustLoss,
-    prelude::PlanarIntrinsicsProblem,
+    planar_intrinsics::{
+        self, IntrinsicsFilterOptions, PlanarIntrinsicsExport, PlanarIntrinsicsProblem,
+    },
     rig_extrinsics::{
         self, RigExtrinsicsExport, RigExtrinsicsInput, RigExtrinsicsProblem,
-        RigIntrinsicsManualInit, run_calibration, step_intrinsics_init_all_with_seed,
-        step_rig_init, step_rig_optimize,
+        run_calibration, step_intrinsics_init_all_with_seed, step_rig_init, step_rig_optimize,
     },
     session::CalibrationSession,
 };
@@ -42,7 +43,8 @@ pub fn get_charuco_grid_first(
 ) -> Option<CharucoDetection> {
     let board_spec = charuco_board.spec();
     let params_sweep = CharucoParams::sweep_for_board(&board_spec);
-    match detect_charuco_best(img, &params_sweep) {
+    let view = gray_view(img);
+    match detect_charuco_best(&view, &params_sweep) {
         Ok(result) => {
             trace!(
                 "get_charuco_grid_first: {} corners, {} markers",
@@ -167,22 +169,22 @@ fn try_calibrate_camera(
     // Робастная потеря и маска нужны здесь, потому что именно этот этап даёт
     // финальные интринсики: риг-пайплайн пере-оптимизацию больше не делает.
     session.update_config(|c| {
-        c.solver.robust_loss = RobustLoss::Huber {
+        c.optimize.reprojection_loss = RobustLoss::Huber {
             scale: RIG_ROBUST_LOSS_SCALE_PX,
         };
-        if let Some(mask) = solver.fix_camera {
-            c.fix_camera = mask;
+        if let Some(fix) = solver.fix_camera.clone() {
+            c.camera.fix = fix;
         }
     })?;
     let views = corr_views_to_view_no_meta(correspondence_views.to_vec());
     let dataset = PlanarDataset::new(views)?;
     session.set_input(dataset)?;
 
-    let mut filter_option = FilterOptions::default();
+    let mut filter_option = IntrinsicsFilterOptions::default();
     filter_option.max_reproj_error = solver.max_reproj_error;
     filter_option.min_points_per_view = solver.min_points_per_view;
     filter_option.remove_sparse_views = solver.remove_sparse_views;
-    planar_intrinsics::run_calibration_with_filtering(&mut session, filter_option)?;
+    planar_intrinsics::run_calibration_with_filtering(&mut session, Some(filter_option))?;
 
     let intrinsics = session.export()?;
 
@@ -230,10 +232,7 @@ pub fn correspondence_view_from_charuco(
 pub fn corr_views_to_view_no_meta(corr_views: Vec<CorrespondenceView>) -> Vec<View<NoMeta>> {
     corr_views
         .into_iter()
-        .map(|corr_view| View {
-            obs: corr_view,
-            meta: NoMeta,
-        })
+        .map(View::without_meta)
         .collect()
 }
 
@@ -268,12 +267,7 @@ pub fn calibrate_multiple_with_charuco_from_images(
             ));
         }
 
-        let rig_view = RigView {
-            obs: RigViewObs {
-                cameras: correspondences,
-            },
-            meta: NoMeta,
-        };
+        let rig_view = RigView::new(RigViewObs::new(correspondences), NoMeta);
 
         rigs.push(rig_view);
     }
@@ -317,12 +311,7 @@ pub fn update_rigs(
     // `min_cameras_per_frame` камер
     let valid_cams = correspondences.iter().filter(|c| c.is_some()).count();
     if valid_cams >= dataset.min_cameras_per_frame {
-        let rig_view = RigView {
-            obs: RigViewObs {
-                cameras: correspondences,
-            },
-            meta: NoMeta,
-        };
+        let rig_view = RigView::new(RigViewObs::new(correspondences), NoMeta);
         rigs.push(rig_view);
     }
 }
@@ -362,11 +351,75 @@ fn new_rig_session() -> Result<CalibrationSession<RigExtrinsicsProblem>, Box<dyn
 {
     let mut session = CalibrationSession::<RigExtrinsicsProblem>::new();
     session.update_config(|c| {
-        c.solver.robust_loss = RobustLoss::Huber {
+        let loss = RobustLoss::Huber {
             scale: RIG_ROBUST_LOSS_SCALE_PX,
         };
+        c.intrinsics_optimize.reprojection_loss = loss;
+        c.rig.reprojection_loss = loss;
+        // В vision-calibration 1.5 дефолт перевёрнут на true. Держим false,
+        // чтобы rig BA не затирал фильтрованные пер-камерные интринсики (8.1).
+        c.rig.refine_intrinsics = false;
+        c.rig.refine_sensor = false;
     })?;
     Ok(session)
+}
+
+fn log_camera_params(index: usize, cam: &CameraParams) {
+    let k = cam.intrinsics.k_matrix();
+    match &cam.distortion {
+        DistortionParams::BrownConrady5 { params } => {
+            info!(
+                "Камера {index}: fx={:.1} fy={:.1} cx={:.1} cy={:.1} k1={:.4} k2={:.4}",
+                k[(0, 0)],
+                k[(1, 1)],
+                k[(0, 2)],
+                k[(1, 2)],
+                params.k1,
+                params.k2
+            );
+        }
+        other => {
+            info!(
+                "Камера {index}: fx={:.1} fy={:.1} cx={:.1} cy={:.1} dist={other:?}",
+                k[(0, 0)],
+                k[(1, 1)],
+                k[(0, 2)],
+                k[(1, 2)],
+            );
+        }
+    }
+}
+
+fn log_rig_residual_stats(export: &RigExtrinsicsExport) {
+    let residuals = &export.diagnostics.per_feature_residuals.target;
+    let mut all_errors: Vec<f64> = residuals.iter().filter_map(|r| r.error_px).collect();
+    if all_errors.is_empty() {
+        return;
+    }
+    log_error_quantiles("RigExtrinsic (all)", &mut all_errors);
+
+    for cam_idx in 0..export.cameras.len() {
+        let mut cam_errors: Vec<f64> = residuals
+            .iter()
+            .filter(|r| r.camera == cam_idx)
+            .filter_map(|r| r.error_px)
+            .collect();
+        if !cam_errors.is_empty() {
+            log_error_quantiles(&format!("RigExtrinsic (cam {cam_idx})"), &mut cam_errors);
+        }
+    }
+}
+
+fn log_error_quantiles(label: &str, errors: &mut [f64]) {
+    errors.sort_by(|a, b| a.total_cmp(b));
+    let n = errors.len();
+    let mean = errors.iter().sum::<f64>() / n as f64;
+    let median = errors[n / 2];
+    let p95 = errors[((n - 1) * 95) / 100];
+    let max = errors[n - 1];
+    info!(
+        "{label}: mean={mean:.3} median={median:.3} p95={p95:.3} max={max:.3} n={n}"
+    );
 }
 
 pub fn calibrate_multiple(
@@ -399,16 +452,7 @@ pub fn calibrate_multiple(
 
     // Диагностика
     for (i, cam) in result.cameras.iter().enumerate() {
-        let k = cam.k.k_matrix();
-        info!(
-            "Камера {i}: fx={:.1} fy={:.1} cx={:.1} cy={:.1} k1={:.4} k2={:.4}",
-            k[(0, 0)],
-            k[(1, 1)],
-            k[(0, 2)],
-            k[(1, 2)],
-            cam.dist.k1,
-            cam.dist.k2
-        );
+        log_camera_params(i, cam);
     }
     info!("mean_reproj_error: {:.2} px", result.mean_reproj_error);
 
@@ -438,24 +482,10 @@ pub fn calibrate_multiple_with_inrinsics(
     }
 
     let rig_dataset = RigExtrinsicsInput::new(rigs, num_cameras)?;
-    let k_vec: Vec<FxFyCxCySkew<f64>> = intrinsics
+    let k_vec: Vec<FxFyCxCy<f64>> = intrinsics.iter().map(|r| r.camera.intrinsics).collect();
+    let d_vec: Vec<DistortionParams> = intrinsics
         .iter()
-        .map(|r| {
-            let vision_calibration::core::IntrinsicsParams::FxFyCxCySkew { params } =
-                r.params.camera.intrinsics.clone();
-            params
-        })
-        .collect();
-    let d_vec: Vec<BrownConrady5<f64>> = intrinsics
-        .iter()
-        .map(|r| {
-            let vision_calibration::core::DistortionParams::BrownConrady5 { params } =
-                r.params.camera.distortion.clone()
-            else {
-                panic!("Expected BrownConrady5 distortion");
-            };
-            params
-        })
+        .map(|r| r.camera.distortion.clone())
         .collect();
 
     let mut session = new_rig_session()?;
@@ -473,42 +503,16 @@ pub fn calibrate_multiple_with_inrinsics(
     // (calibrate_camera), где потеря робастная и маска настраивается.
     // step_intrinsics_init_all_with_seed сам заполняет per_cam_target_poses,
     // поэтому step_rig_init ниже работает без пропущенной стадии.
-    step_rig_init(&mut session)?;
+    step_rig_init(&mut session, None)?;
     step_rig_optimize(&mut session, None)?;
     let result: RigExtrinsicsExport = session.export()?;
 
-    // Диагностика репроекции по уровням: `Intrinsic` — «пол» (поза доски своя
-    // для каждой пары камера/вид, экстринсики не участвуют), `RigExtrinsic` —
-    // через модель рига. Разрыв между ними отделяет плохие данные/детекцию от
-    // плохой геометрии рига; mean_reproj_error — training-метрика и этого не
-    // показывает (8.5/8.6).
-    if let Some(dataset) = session.input() {
-        match vision_calibration::analysis::rig_extrinsics_report(&result, dataset) {
-            Ok(report) => {
-                for level in &report.levels {
-                    let s = &level.overall;
-                    info!(
-                        "{:?}: mean={:.3} median={:.3} p95={:.3} max={:.3} n={}",
-                        level.level, s.mean, s.median, s.p95, s.max, s.count
-                    );
-                }
-            }
-            Err(e) => warn!("Не удалось построить отчёт по репроекции: {e}"),
-        }
-    }
+    // Диагностика квантилей репроекции по остаткам риг-модели (8.5/8.6).
+    log_rig_residual_stats(&result);
 
     // Диагностика результата — те же ключевые метрики, что и в calibrate_multiple
     for (i, cam) in result.cameras.iter().enumerate() {
-        let k = cam.k.k_matrix();
-        info!(
-            "Камера {i}: fx={:.1} fy={:.1} cx={:.1} cy={:.1} k1={:.4} k2={:.4}",
-            k[(0, 0)],
-            k[(1, 1)],
-            k[(0, 2)],
-            k[(1, 2)],
-            cam.dist.k1,
-            cam.dist.k2
-        );
+        log_camera_params(i, cam);
     }
     info!("mean_reproj_error: {:.2} px", result.mean_reproj_error);
 
@@ -523,8 +527,8 @@ pub fn save_calibration_to_yaml(
     calibration: &RigExtrinsicsExport,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut compact = calibration.clone();
-    compact.per_feature_residuals = Default::default();
-    compact.image_manifest = None;
+    compact.diagnostics.per_feature_residuals = Default::default();
+    compact.diagnostics.image_manifest = None;
     let yaml = serde_yml::to_string(&compact)?;
     std::fs::write(path, yaml)?;
     Ok(())
@@ -603,9 +607,15 @@ mod robust_loss_tests {
     #[test]
     fn rig_session_uses_huber_by_default() {
         let session = new_rig_session().expect("сессия создаётся");
-        match session.config.solver.robust_loss {
+        let cfg = session.config();
+        match cfg.rig.reprojection_loss {
             RobustLoss::Huber { scale } => assert_eq!(scale, RIG_ROBUST_LOSS_SCALE_PX),
             other => panic!("ожидался Huber, получено {other:?}"),
         }
+        match cfg.intrinsics_optimize.reprojection_loss {
+            RobustLoss::Huber { scale } => assert_eq!(scale, RIG_ROBUST_LOSS_SCALE_PX),
+            other => panic!("ожидался Huber, получено {other:?}"),
+        }
+        assert!(!cfg.rig.refine_intrinsics);
     }
 }

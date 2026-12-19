@@ -461,16 +461,20 @@ impl ViewerApp {
         let Some(Ok(frame)) = self.current_frame() else { return };
         let fov = self.camera.map_or(30.0, |c| c.fov_deg);
         let focal = 0.5 * h as f64 / (0.5 * (fov as f64).to_radians()).tan();
+        let cam0_model = self
+            .calib
+            .as_ref()
+            .and_then(|calib| calib.cameras[0].build().ok().map(|m| (calib.cam_se3_rig[0], m)));
         let visible: Vec<(f32, Pos2, Color32)> = frame
             .points
             .iter()
             .zip(&frame.colors)
             .filter_map(|(p, c)| {
                 let world = nalgebra::Point3::new(p[0] as f64, p[1] as f64, p[2] as f64);
-                let (px, depth) = match &self.calib {
-                    Some(calib) => {
-                        let pc = calib.cam_se3_rig[0] * world;
-                        (calib.cameras[0].project_point(&pc)?, pc.z)
+                let (px, depth) = match &cam0_model {
+                    Some((cam0_se3_rig, model)) => {
+                        let pc = *cam0_se3_rig * world;
+                        (model.project_point(&pc)?, pc.z)
                     }
                     None => {
                         if world.z <= 0.0 {

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use vision_calibration::core::CameraFixMask;
+use vision_calibration::core::CameraFix;
 
 /// Параметры детекции ArUco-маркеров и интерполяции углов ChArUco.
 ///
@@ -86,7 +86,7 @@ pub struct SolverParams {
     /// k2 = -6.5 у cam0 против -0.07 в свободном фите). Для такого сценария
     /// нужен двухпроходный прогон с явной подстановкой значений.
     #[serde(default)]
-    pub fix_camera: Option<CameraFixMask>,
+    pub fix_camera: Option<CameraFix>,
 }
 
 impl Default for SolverParams {

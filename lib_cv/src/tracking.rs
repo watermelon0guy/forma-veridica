@@ -15,7 +15,7 @@
 use std::fmt::Write as _;
 
 use nalgebra::Point2;
-use optical_flow_lk::{TrackStatus, build_pyramid, calc_optical_flow_ex};
+use optical_flow_lk::{TrackParams, TrackStatus, build_pyramid, calc_optical_flow_ex};
 
 /// Состояние трека. Провал измерения — сразу `Dead`: потерянная точка потеряна,
 /// второго шанса у неё нет.
@@ -259,14 +259,17 @@ pub fn track_from_anchor(
             .get(cam)
             .map(|p| p.iter().map(|q| (q.x as f32, q.y as f32)).collect());
 
+        let lk_params = TrackParams {
+            window_size: window,
+            max_iterations: iterations,
+            min_eigen_threshold: optical_flow_lk::DEFAULT_MIN_EIGEN_THRESHOLD,
+        };
         let forward = calc_optical_flow_ex(
             &anchor_pyramids[cam],
             &current_pyramids[cam],
             &anchor_f32,
             predicted_f32.as_deref(),
-            window,
-            iterations,
-            optical_flow_lk::DEFAULT_MIN_EIGEN_THRESHOLD,
+            lk_params,
         );
         let forward_pos: Vec<(f32, f32)> = forward.iter().map(|r| r.pos).collect();
         // Обратный проход сеется позицией якоря — так же, как в самом крейте
@@ -280,9 +283,7 @@ pub fn track_from_anchor(
             &anchor_pyramids[cam],
             &forward_pos,
             Some(&anchor_f32),
-            window,
-            iterations,
-            optical_flow_lk::DEFAULT_MIN_EIGEN_THRESHOLD,
+            lk_params,
         );
 
         for (i, outcome) in outcomes.iter_mut().enumerate() {

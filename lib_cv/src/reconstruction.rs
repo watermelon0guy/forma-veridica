@@ -2,7 +2,7 @@ use log::{debug, trace, warn};
 use nalgebra::{DMatrix, Matrix3, Matrix3x4, Point2, Point3, SVD, Vector3};
 use sift::KeyPoint;
 use std::path::Path;
-use vision_calibration::core::{Iso3, PinholeCamera};
+use vision_calibration::core::{CameraParams, DistortionParams, Iso3};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
 #[derive(Debug, Clone)]
@@ -44,7 +44,7 @@ pub fn build_projection_matrices(export: &RigExtrinsicsExport) -> Vec<Matrix3x4<
             );
         }
 
-        let k = export.cameras[i].k.k_matrix();
+        let k = export.cameras[i].intrinsics.k_matrix();
         let rt: Matrix3x4<f64> = export.cam_se3_rig[i]
             .to_homogeneous()
             .fixed_view::<3, 4>(0, 0)
@@ -62,8 +62,8 @@ pub fn compute_fundamental_matrix(export: &RigExtrinsicsExport) -> Matrix3<f64> 
         export.cameras.len() == 2,
         "Фундаментальная матрица определена только для 2 камер"
     );
-    let k0 = export.cameras[0].k.k_matrix();
-    let k1 = export.cameras[1].k.k_matrix();
+    let k0 = export.cameras[0].intrinsics.k_matrix();
+    let k1 = export.cameras[1].intrinsics.k_matrix();
 
     // cam_se3_rig[i] = T_Ci_R (rig -> camera_i)
     // T_C1_C0 = T_C1_R * T_R_C0 = cam_se3_rig[1] * cam_se3_rig[0]^{-1}
@@ -143,17 +143,22 @@ pub fn filter_matches_by_epipolar(
 /// Обратный ход: K⁻¹ → undistort → K (без дисторсии).
 pub fn undistort_points(
     points_px: &[Point2<f64>], // N искажённых пикселей
-    camera: &PinholeCamera,
+    camera: &CameraParams,
 ) -> Vec<Point2<f64>> {
     // N неискажённых пикселей
-    let k = camera.k.k_matrix();
+    let k = camera.intrinsics.k_matrix();
+    let model = camera
+        .build()
+        .expect("невалидная модель камеры при снятии дисторсии");
     points_px
         .iter()
         .map(|px| {
-            let ray = camera.backproject_pixel(px);
-            // ray.point = (x_norm, y_norm, 1.0) — неискажённые нормализованные
-            let pixel = k * ray.point; // K · (x, y, 1) → (u_undist, v_undist, 1)
-            Point2::new(pixel.x, pixel.y)
+            let ray = model.backproject_pixel(px);
+            // Для pinhole ray.direction = (x_norm, y_norm, 1.0);
+            // point_at_unit_depth() корректно нормализует по z и для других моделей.
+            let p = ray.point_at_unit_depth().unwrap_or(ray.direction);
+            let pixel = k * p;
+            Point2::new(pixel.x / pixel.z, pixel.y / pixel.z)
         })
         .collect()
 }
@@ -176,20 +181,29 @@ pub fn triangulate_points_multiple(
 
     // Диагностика: логируем параметры камер
     for (i, cam) in camera_params.cameras.iter().enumerate() {
-        let k = cam.k.k_matrix();
+        let k = cam.intrinsics.k_matrix();
         let iso = camera_params.cam_se3_rig[i];
-        trace!(
-            "Камера {i}: fx={:.1} fy={:.1} cx={:.1} cy={:.1} dist=({:.4},{:.4},{:.4},{:.4},{:.4})",
-            k[(0, 0)],
-            k[(1, 1)],
-            k[(0, 2)],
-            k[(1, 2)],
-            cam.dist.k1,
-            cam.dist.k2,
-            cam.dist.k3,
-            cam.dist.p1,
-            cam.dist.p2
-        );
+        match &cam.distortion {
+            DistortionParams::BrownConrady5 { params } => trace!(
+                "Камера {i}: fx={:.1} fy={:.1} cx={:.1} cy={:.1} dist=({:.4},{:.4},{:.4},{:.4},{:.4})",
+                k[(0, 0)],
+                k[(1, 1)],
+                k[(0, 2)],
+                k[(1, 2)],
+                params.k1,
+                params.k2,
+                params.k3,
+                params.p1,
+                params.p2
+            ),
+            other => trace!(
+                "Камера {i}: fx={:.1} fy={:.1} cx={:.1} cy={:.1} dist={other:?}",
+                k[(0, 0)],
+                k[(1, 1)],
+                k[(0, 2)],
+                k[(1, 2)],
+            ),
+        }
         trace!(
             "  rig->cam: t=({:.3},{:.3},{:.3}) R_angle={:.1}°",
             iso.translation.x,
@@ -572,9 +586,11 @@ pub fn track_points_optical_flow_all(
             &curr_pyramid,
             &prev_f32,
             None,
-            window_size,
-            max_iterations,
-            0.001,
+            optical_flow_lk::TrackParams {
+                window_size,
+                max_iterations,
+                min_eigen_threshold: 0.001,
+            },
         );
 
         // TrackResult -> Point2<f64>
@@ -788,9 +804,9 @@ impl DepthCheck {
         if i0 >= export.cameras.len() || i1 >= export.cameras.len() {
             return None;
         }
-        let k0 = export.cameras[i0].k.k_matrix();
+        let k0 = export.cameras[i0].intrinsics.k_matrix();
         let k0_inv = k0.try_inverse()?;
-        let k1_inv = export.cameras[i1].k.k_matrix().try_inverse()?;
+        let k1_inv = export.cameras[i1].intrinsics.k_matrix().try_inverse()?;
         // T_C1_C0: x_cam1 = R · x_cam0 + t
         let t_c1_c0 = &export.cam_se3_rig[i1] * export.cam_se3_rig[i0].inverse();
         let r = t_c1_c0.rotation.to_rotation_matrix().into_inner();
@@ -1107,18 +1123,16 @@ mod triangulation_tests {
     fn synthetic_export(baseline: f64) -> RigExtrinsicsExport {
         let yaml = format!(
             r#"kind: rig_extrinsics
+schema_version: 1
 cameras:
-  - proj: null
-    dist: {{k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}}
-    sensor: null
-    k: {{fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 400.0, skew: 0.0}}
-    _phantom: null
-  - proj: null
-    dist: {{k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}}
-    sensor: null
-    k: {{fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 400.0, skew: 0.0}}
-    _phantom: null
-sensors: null
+  - projection: {{type: pinhole}}
+    distortion: {{type: brown_conrady5, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}}
+    sensor: {{type: identity}}
+    intrinsics: {{fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 400.0}}
+  - projection: {{type: pinhole}}
+    distortion: {{type: brown_conrady5, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}}
+    sensor: {{type: identity}}
+    intrinsics: {{fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 400.0}}
 cam_se3_rig:
   - rotation: [0.0, 0.0, 0.0, 1.0]
     translation: [0.0, 0.0, 0.0]
@@ -1127,7 +1141,6 @@ cam_se3_rig:
 rig_se3_target: []
 mean_reproj_error: 0.0
 per_cam_reproj_errors: [0.0, 0.0]
-per_feature_residuals: {{}}
 "#
         );
         serde_yml::from_str(&yaml).expect("синтетическая калибровка должна десериализоваться")
