@@ -145,7 +145,10 @@ pub fn calibrate_camera(
         match try_calibrate_camera(&correspondence_views, solver) {
             Ok(intrinsics) => return Ok(intrinsics),
             Err(e) => {
-                let Some(view) = degenerate_view_index(&e.to_string()) else {
+                let original_index = e
+                    .downcast_ref::<DegenerateViewError>()
+                    .map(|deg| deg.original_index);
+                let Some(view) = original_index else {
                     return Err(e);
                 };
                 if view >= correspondence_views.len() || dropped >= max_dropped {
@@ -162,13 +165,60 @@ pub fn calibrate_camera(
     }
 }
 
-/// Номер вырожденного вида из текста ошибки солвера
-/// (`... failed to recover pose for view 247: ...`).
-fn degenerate_view_index(message: &str) -> Option<usize> {
+/// Номер вырожденного вида из текста ошибки солвера.
+///
+/// В vision-calibration 1.5.0 формат — `pose estimation failed for cam {cam}
+/// view {local}: ...`; старый `... for view {idx}: ...` оставлен как fallback.
+fn pose_failed_view_index(message: &str) -> Option<usize> {
+    if let Some(after_cam) = message.split("pose estimation failed for cam ").nth(1)
+        && let Some((_, after_view)) = after_cam.split_once(" view ")
+    {
+        let digits: String = after_view
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(index) = digits.parse() {
+            return Some(index);
+        }
+    }
     let after = message.split("for view ").nth(1)?;
     let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
 }
+
+/// Удаляет из `map` позиции, отмеченные в `removed`, сохраняя порядок остальных.
+fn drop_indices(map: &mut Vec<usize>, removed: &[usize]) {
+    let mut drop_flags = vec![false; map.len()];
+    for &index in removed {
+        if let Some(flag) = drop_flags.get_mut(index) {
+            *flag = true;
+        }
+    }
+    let mut position = 0usize;
+    map.retain(|_| {
+        let keep = !drop_flags[position];
+        position += 1;
+        keep
+    });
+}
+
+/// Вырожденный вид, найденный в первом или втором проходе солвера.
+///
+/// `original_index` — позиция вида в исходном списке `correspondence_views`:
+/// после фильтрации локальные номера сдвигаются (N15).
+#[derive(Debug)]
+struct DegenerateViewError {
+    original_index: usize,
+    message: String,
+}
+
+impl std::fmt::Display for DegenerateViewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for DegenerateViewError {}
 
 fn try_calibrate_camera(
     correspondence_views: &[CorrespondenceView],
@@ -189,11 +239,44 @@ fn try_calibrate_camera(
     let dataset = PlanarDataset::new(views)?;
     session.set_input(dataset)?;
 
+    // Карта «локальный вид текущей сессии -> исходный вид доски».
+    let mut view_map: Vec<usize> = (0..correspondence_views.len()).collect();
+
+    // Проход 1: ошибка позы именует локальный вид, переводим его в исходный индекс.
+    if let Err(e) = planar_intrinsics::run_calibration(&mut session) {
+        let message = e.to_string();
+        if let Some(local) = pose_failed_view_index(&message)
+            && let Some(&orig) = view_map.get(local)
+        {
+            return Err(Box::new(DegenerateViewError {
+                original_index: orig,
+                message,
+            }));
+        }
+        return Err(Box::new(e));
+    }
+
     let mut filter_option = IntrinsicsFilterOptions::default();
     filter_option.max_reproj_error = solver.max_reproj_error;
     filter_option.min_points_per_view = solver.min_points_per_view;
     filter_option.remove_sparse_views = solver.remove_sparse_views;
-    planar_intrinsics::run_calibration_with_filtering(&mut session, Some(filter_option))?;
+    let filter_res = planar_intrinsics::step_filter(&mut session, Some(filter_option))?;
+    drop_indices(&mut view_map, &filter_res.views_removed);
+
+    // Проход 2: map уже обновлён после фильтра, поэтому локальный номер
+    // переводится в исходный индекс доски.
+    if let Err(e) = planar_intrinsics::run_calibration(&mut session) {
+        let message = e.to_string();
+        if let Some(local) = pose_failed_view_index(&message)
+            && let Some(&orig) = view_map.get(local)
+        {
+            return Err(Box::new(DegenerateViewError {
+                original_index: orig,
+                message,
+            }));
+        }
+        return Err(Box::new(e));
+    }
 
     let intrinsics = session.export()?;
 
@@ -754,5 +837,38 @@ mod n6_tests {
         assert_eq!(rigs.len(), 1);
         assert_eq!(rigs[0].obs.cameras.len(), 2);
         assert!(rigs[0].obs.cameras.iter().all(|v| v.is_some()));
+    }
+}
+
+#[cfg(test)]
+mod n15_tests {
+    use super::{drop_indices, pose_failed_view_index};
+
+    /// N15: 1.5.0 именует вид как `... for cam {cam} view {local}`, старый
+    /// формат `... for view {idx}` должен остаться запасным разбором.
+    #[test]
+    fn pose_failed_view_index_parses_v15_and_legacy_messages() {
+        assert_eq!(
+            pose_failed_view_index(
+                "pose estimation failed for cam 1 view 247: homography is degenerate"
+            ),
+            Some(247)
+        );
+        assert_eq!(
+            pose_failed_view_index("failed to recover pose for view 12: bad pose"),
+            Some(12)
+        );
+        assert_eq!(pose_failed_view_index("другая ошибка без номера вида"), None);
+    }
+
+    /// N15: после фильтрации локальный индекс второго прохода должен
+    /// переводиться в исходный индекс доски, а не удаляться по старой позиции.
+    #[test]
+    fn drop_indices_remaps_second_pass_view_to_original_index() {
+        let mut map: Vec<usize> = (0..6).collect();
+        drop_indices(&mut map, &[1, 3]);
+        assert_eq!(map, vec![0, 2, 4, 5]);
+        // Во втором проходе local_idx = 2 — это исходный вид 4, а не 2.
+        assert_eq!(map[2], 4);
     }
 }

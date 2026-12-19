@@ -2,9 +2,10 @@ use std::sync::mpsc::TryRecvError;
 
 use eframe::egui::{CentralPanel, ProgressBar, Ui};
 
-use crate::app::ReconstructionApp;
+use crate::app::{PipelineState, ReconstructionApp};
 
 pub fn process_screen(app: &mut ReconstructionApp, ui: &mut Ui) {
+    let mut return_to_setup = false;
     CentralPanel::default().show(ui, |ui| {
         // Запускаем поток, если ещё не запущен
         if app.pipeline_thread.is_none()
@@ -69,6 +70,10 @@ pub fn process_screen(app: &mut ReconstructionApp, ui: &mut Ui) {
                         ui.heading("Ошибка реконструкции");
                         ui.add_space(10.0);
                         ui.colored_label(eframe::egui::Color32::RED, e);
+                        ui.add_space(20.0);
+                        if ui.button("Вернуться к настройке").clicked() {
+                            return_to_setup = true;
+                        }
                     }
                 }
             } else {
@@ -76,4 +81,9 @@ pub fn process_screen(app: &mut ReconstructionApp, ui: &mut Ui) {
             }
         });
     });
+
+    if return_to_setup {
+        app.reset_run_state();
+        app.state = PipelineState::AlignVideos;
+    }
 }

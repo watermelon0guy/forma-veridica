@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use eframe::egui::{Align, Button, CentralPanel, Color32, Layout, RichText, Ui};
-use lib_pipeline::config::CameraConfig;
+use lib_pipeline::config::append_unique_cameras;
 
 use crate::app::{PipelineState, ReconstructionApp};
 
@@ -80,8 +80,7 @@ fn select_videos(app: &mut ReconstructionApp) {
         .pick_files()
     {
         Some(paths) => {
-            app.reconstruction_config.cameras =
-                paths.iter().map(|p| CameraConfig::new(p)).collect();
+            append_unique_cameras(&mut app.reconstruction_config.cameras, paths);
         }
         None => return,
     }

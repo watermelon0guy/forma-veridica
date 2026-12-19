@@ -1,4 +1,6 @@
-use eframe::egui::{Align, Button, CentralPanel, Frame, Grid, Image, Layout, ScrollArea, Ui, vec2};
+use eframe::egui::{
+    Align, Button, CentralPanel, Frame, Grid, Id, Image, Layout, ScrollArea, Ui, vec2,
+};
 use lib_cv::video::VideoPlayer;
 use lib_ui::utils::set_color_image_to_texture_handle;
 use log::error;
@@ -83,6 +85,7 @@ pub fn align_video_screen(app: &mut ReconstructionApp, ui: &mut Ui) {
                     .clicked()
                 {
                     app.sync_offsets_from_players();
+                    app.reset_run_state();
                     app.state = PipelineState::ReadyToProcess;
                 }
             });
@@ -126,25 +129,45 @@ fn render_video_card(
                         }
                     }
 
-                    let duration = video_player.length_in_seconds();
+                    let max_time = video_player.max_seek_time_seconds();
+                    // Ключ черновика привязан к текстуре конкретного видео.
+                    let draft_id = Id::unique(("video_slider_draft", texture_handle.id()));
                     ui.scope(|ui| {
                         ui.spacing_mut().slider_width = ui.available_width()
                             - ui.spacing().interact_size.x
                             - ui.spacing().item_spacing.x;
 
-                        let slider_response = ui.add(eframe::egui::Slider::new(
-                            &mut video_player.current_time_in_seconds,
-                            0.0..=duration,
-                        ));
+                        // Пока ползунок тащат, показываем черновик из temp-данных egui
+                        // и НЕ мутируем время плеера; seek уходит только на отпускании (N3/7.7).
+                        let draft = ui
+                            .ctx()
+                            .data_mut(|d| *d.get_temp_mut_or_default::<Option<f64>>(draft_id));
+                        let mut requested = draft
+                            .unwrap_or(video_player.current_time_in_seconds)
+                            .clamp(0.0, max_time);
+                        let slider_response =
+                            ui.add(eframe::egui::Slider::new(&mut requested, 0.0..=max_time));
+
                         // Сик только когда пользователь отпустил ползунок: иначе
                         // на каждый кадр перетаскивания уходил контейнерный seek (N3),
-                        // а поле времени перезаписывалось запрошенным значением.
+                        // а время плеера перезаписывалось запрошенным значением.
                         let released =
                             slider_response.drag_stopped() || (slider_response.changed() && !slider_response.dragged());
-                        if released {
-                            if let Err(e) = video_player.seek_to_time(video_player.current_time_in_seconds) {
+                        if slider_response.dragged() {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(draft_id, Some(requested));
+                            });
+                        } else if released {
+                            if let Err(e) = video_player.seek_to_time(requested) {
                                 error!("Ошибка при поиске по времени: {e}");
                             }
+                            // Сбрасываем черновик: при ошибке seek ползунок встанет
+                            // на реальное время плеера.
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(draft_id, None::<f64>));
+                        } else if draft.is_some() {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(draft_id, None::<f64>));
                         }
                     });
                 });

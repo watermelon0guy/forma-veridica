@@ -442,18 +442,30 @@ pub fn run_reconstruction(
     info!("Опорная камера для оси времени: {reference}");
 
     // --- Первый кадр ---
+    // Пропуски по гэпам считаем уже здесь, чтобы они вошли в итоговый skipped_gap (N16).
+    let mut skipped_gap: usize = 0;
     let mut skews: Vec<i64> = Vec::new();
-    let (first_frames, first_pts_micros) = match next_sample(&mut players, &plan)? {
-        SampleOutcome::Sample {
-            images,
-            skew_micros,
-            pts_micros,
-        } => {
-            skews.push(skew_micros);
-            (images, pts_micros)
+    let (first_frames, first_pts_micros) = loop {
+        match next_sample(&mut players, &plan)? {
+            SampleOutcome::Sample {
+                images,
+                skew_micros,
+                pts_micros,
+            } => {
+                skews.push(skew_micros);
+                break (images, pts_micros);
+            }
+            SampleOutcome::Gap { reason } => {
+                skipped_gap += 1;
+                warn!("Кадр 0: пропуск сэмпла из-за разрыва времени: {reason}");
+                if !advance_reference(&mut players, &plan)? {
+                    return Err(
+                        "Клип пуст: ни одного полного сэмпла без разрыва времени".into()
+                    );
+                }
+            }
+            SampleOutcome::EndOfStream => return Err("Клип пуст: кадра 0 нет".into()),
         }
-        SampleOutcome::Gap { reason } => return Err(format!("Кадр 0 недоступен: {reason}")),
-        SampleOutcome::EndOfStream => return Err("Клип пуст: кадра 0 нет".into()),
     };
     // Следующий сэмпл цикла должен стать кадром `frame_step`, а не повторить нулевой.
     if !advance_reference(&mut players, &plan)? {
@@ -707,7 +719,6 @@ pub fn run_reconstruction(
 
     let mut frame_idx: usize = 1;
     let mut empty_frames: usize = 0;
-    let mut skipped_gap: usize = 0;
     let mut total_rejected_3d_gate: usize = 0;
 
     if duration_seconds.is_finite() && duration_seconds > 0.0 {

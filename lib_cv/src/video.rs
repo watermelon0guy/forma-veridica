@@ -87,6 +87,38 @@ fn rescale_to_micros(ticks: i64, num: i64, den: i64) -> i64 {
     value.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
+/// Длительность и число кадров по метаданным потока с запасными вариантами.
+///
+/// `stream_duration`/`container_duration_us` могут быть `AV_NOPTS_VALUE`
+/// (`i64::MIN`), поэтому проверяем строгое `> 0`, а не только ненулевость.
+fn resolve_duration_and_frames(
+    stream_duration: i64,
+    time_base: f64,
+    container_duration_us: i64,
+    stream_frames: i64,
+    frame_rate: f32,
+) -> (f64, u64) {
+    let duration_seconds = if stream_duration > 0 && time_base.is_finite() && time_base > 0.0 {
+        stream_duration as f64 * time_base
+    } else if container_duration_us > 0 {
+        container_duration_us as f64 / 1_000_000.0
+    } else if stream_frames > 0 && frame_rate.is_finite() && frame_rate > 0.0 {
+        stream_frames as f64 / frame_rate as f64
+    } else {
+        0.0
+    };
+
+    let total_frames = if stream_frames > 0 {
+        stream_frames as u64
+    } else if duration_seconds > 0.0 && frame_rate.is_finite() && frame_rate > 0.0 {
+        (duration_seconds * frame_rate as f64).round().max(0.0) as u64
+    } else {
+        0
+    };
+
+    (duration_seconds, total_frames)
+}
+
 /// Уже известный плееру кадр: тот, что на экране, или декодированный про запас.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Known {
@@ -187,13 +219,14 @@ impl VideoPlayer {
             }
         };
 
-        let total_frames = stream.frames().max(0) as u64;
         // У MKV/WebM и некоторых MP4 duration потока не заполнен — берём из контейнера.
-        let duration_seconds = if stream.duration() > 0 {
-            stream.duration() as f64 * f64::from(stream.time_base())
-        } else {
-            input.duration() as f64 / 1_000_000.0
-        };
+        let (duration_seconds, total_frames) = resolve_duration_and_frames(
+            stream.duration(),
+            f64::from(stream.time_base()),
+            input.duration(),
+            stream.frames(),
+            frame_rate,
+        );
 
         let mut player = Self {
             input,
@@ -233,16 +266,13 @@ impl VideoPlayer {
         }
     }
 
-    /// Шаг назад на `amount` кадров; кадр 0 достижим, левее него — ошибка (7.7).
+    /// Шаг назад на `amount` кадров; левее кадра 0 цель клампится в начало видео.
     pub fn rewind_backward(&mut self, amount: u64) -> Result<(), VideoError> {
         let interval = self.frame_interval_micros();
         let base = self
             .current_pts_micros
             .ok_or_else(|| VideoError::Other("Неизвестен PTS текущего кадра".into()))?;
-        let target = base - amount as i64 * interval;
-        if target < 0 {
-            return Err(VideoError::Other("Это начало видео".into()));
-        }
+        let target = (base - amount as i64 * interval).max(0);
         match self.frame_nearest(target, interval)? {
             Advance::Frame { .. } | Advance::Gap { .. } => Ok(()),
             Advance::EndOfStream => Err(VideoError::EndOfStream),
@@ -259,6 +289,13 @@ impl VideoPlayer {
     }
 
     pub fn seek_to_time(&mut self, seconds: f64) -> Result<(), VideoError> {
+        // Без известной длительности допустима только позиция 0: плеер уже на кадре 0.
+        if self.duration_seconds <= 0.0 {
+            if seconds == 0.0 {
+                return Ok(());
+            }
+            return Err(format!("Время {seconds} находится за пределами видео").into());
+        }
         if !(0.0..self.duration_seconds).contains(&seconds) {
             return Err(format!("Время {seconds} находится за пределами видео").into());
         }
@@ -275,6 +312,18 @@ impl VideoPlayer {
             return Err(VideoError::Other(
                 "Неизвестна частота кадров, индекс кадра неприменим".into(),
             ));
+        }
+        if self.total_frames > 0 && frame >= self.total_frames {
+            return Err(format!(
+                "Кадр {frame} вне диапазона видео (всего {} кадров)",
+                self.total_frames
+            )
+            .into());
+        }
+        if self.duration_seconds > 0.0
+            && (frame as f64 / self.frame_rate as f64) >= self.duration_seconds
+        {
+            return Err(format!("Кадр {frame} вне диапазона видео по времени").into());
         }
         let target = (frame as f64 / self.frame_rate as f64 * 1e6) as i64;
         let tolerance = self.frame_interval_micros();
@@ -444,6 +493,20 @@ impl VideoPlayer {
         self.duration_seconds
     }
 
+    /// Максимальная позиция слайдера: строго меньше `duration_seconds`, чтобы
+    /// правый край попадал в полуинтервал `[0, duration)` (7.7).
+    pub fn max_seek_time_seconds(&self) -> f64 {
+        if self.duration_seconds <= 0.0 {
+            return 0.0;
+        }
+        let dt = if self.frame_rate > 0.0 {
+            1.0 / self.frame_rate as f64
+        } else {
+            0.001
+        };
+        (self.duration_seconds - dt).max(0.0)
+    }
+
     pub fn current_frame(&self) -> u64 {
         self.current_frame
     }
@@ -555,7 +618,41 @@ fn rgb_frame_to_dynamic_image(frame: &VideoFrame) -> Result<DynamicImage, VideoE
 
 #[cfg(test)]
 mod tests {
-    use super::{Known, place_known};
+    use super::{Known, place_known, resolve_duration_and_frames};
+
+    /// N7: валидный duration потока приоритетнее контейнера, `nb_frames`
+    /// остаётся источником числа кадров.
+    #[test]
+    fn resolve_duration_prefers_stream_duration_and_frames() {
+        let (duration, frames) = resolve_duration_and_frames(300, 1.0 / 30.0, 5_000_000, 240, 30.0);
+        assert!((duration - 10.0).abs() < 1e-9);
+        assert_eq!(frames, 240);
+    }
+
+    /// N7: `AV_NOPTS_VALUE` в duration потока и контейнера — не длительность.
+    #[test]
+    fn resolve_duration_ignores_av_nopts_value() {
+        let (duration, frames) =
+            resolve_duration_and_frames(i64::MIN, 1.0 / 30.0, i64::MIN, 0, 30.0);
+        assert_eq!(duration, 0.0);
+        assert_eq!(frames, 0);
+    }
+
+    /// N7: пустой `nb_frames` — число кадров оценивается по длительности и fps.
+    #[test]
+    fn resolve_frames_falls_back_to_duration_and_fps() {
+        let (duration, frames) = resolve_duration_and_frames(0, 1.0 / 30.0, 1_000_000, 0, 29.97);
+        assert!((duration - 1.0).abs() < 1e-9);
+        assert_eq!(frames, 30);
+    }
+
+    /// N7: без duration потока и контейнера длительность берётся из `nb_frames`.
+    #[test]
+    fn resolve_duration_falls_back_to_stream_frames() {
+        let (duration, frames) = resolve_duration_and_frames(0, 1.0 / 30.0, 0, 90, 30.0);
+        assert!((duration - 3.0).abs() < 1e-9);
+        assert_eq!(frames, 90);
+    }
 
     /// N13: запасной кадр позже цели не должен вытеснять текущий из выбора.
     #[test]

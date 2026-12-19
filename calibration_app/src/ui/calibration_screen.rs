@@ -82,6 +82,7 @@ pub fn calibration_screen(app: &mut CalibrationApp, ui: &mut Ui) {
                 ui.label(err);
                 ui.add_space(20.0);
                 if ui.button("Вернуться к настройке").clicked() {
+                    app.reset_run_state();
                     app.state = crate::app::CalibrationStep::SetupCharucoBoard;
                 }
             } else {

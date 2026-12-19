@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use eframe::egui::{Align, Button, Layout, RichText, Ui};
-use lib_pipeline::config::CameraConfig;
+use lib_pipeline::config::append_unique_cameras;
 
 use crate::app::{CalibrationApp, CalibrationStep};
 
@@ -61,13 +61,7 @@ fn select_videos(app: &mut CalibrationApp) {
         .pick_files()
     {
         Some(paths) => {
-            app.calibration_config.cameras = paths
-                .into_iter()
-                .map(|video_path| CameraConfig {
-                    video_path,
-                    start_time_in_seconds: 0.0,
-                })
-                .collect();
+            append_unique_cameras(&mut app.calibration_config.cameras, paths);
         }
         None => return,
     }

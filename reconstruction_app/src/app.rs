@@ -4,6 +4,7 @@ use lib_cv::video::VideoPlayer;
 use lib_pipeline::config::ReconstructionConfig;
 use lib_pipeline::runner::run_reconstruction;
 use lib_ui::utils::dynamic_image_to_color_image;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
@@ -21,6 +22,8 @@ pub(crate) struct ReconstructionApp {
     // Для экрана выравнивания
     pub video_players: Vec<VideoPlayer>,
     pub video_texture_handles: Vec<TextureHandle>,
+    /// Пути, для которых сейчас открыты плееры и текстуры (инвалидация кэша 17.2).
+    pub video_cache_paths: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -40,6 +43,7 @@ impl Default for ReconstructionApp {
             pipeline_result: None,
             video_players: Vec::new(),
             video_texture_handles: Vec::new(),
+            video_cache_paths: Vec::new(),
             reconstruction_progress: Default::default(),
             advanced_params_open: false,
         }
@@ -66,6 +70,14 @@ impl ReconstructionApp {
         Self::default()
     }
 
+    /// Сбросить состояние прогона реконструкции, чтобы его можно было запустить заново.
+    pub(crate) fn reset_run_state(&mut self) {
+        self.pipeline_thread = None;
+        self.pipeline_result_rx = None;
+        self.pipeline_result = None;
+        self.reconstruction_progress = Default::default();
+    }
+
     pub(crate) fn num_cameras(&self) -> Option<usize> {
         match &self.calibration_data {
             Some(cd) => Some(cd.cameras.len()),
@@ -74,19 +86,41 @@ impl ReconstructionApp {
     }
 
     pub(crate) fn init_videos(&mut self, ctx: &eframe::egui::Context) -> Result<(), String> {
-        if !self.video_players.is_empty() {
+        let paths: Vec<PathBuf> = self
+            .reconstruction_config
+            .cameras
+            .iter()
+            .map(|camera| camera.video_path.clone())
+            .collect();
+        if self.video_players.len() == paths.len()
+            && self.video_texture_handles.len() == paths.len()
+            && self.video_cache_paths == paths
+        {
             return Ok(());
         }
-        for (i, cam) in self.reconstruction_config.cameras.iter().enumerate() {
-            let vp = VideoPlayer::new(&cam.video_path).map_err(|e| e.to_string())?;
-            let texture = ctx.load_texture(
-                format!("recon_video_{i}"),
-                dynamic_image_to_color_image(vp.dynamic_image()),
-                TextureOptions::default(),
-            );
-            self.video_players.push(vp);
-            self.video_texture_handles.push(texture);
+
+        // Сначала открываем все видео и готовим текстуры локально: при ошибке
+        // любой камеры прежнее согласованное состояние остаётся нетронутым (17.2/17.3).
+        let mut players = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let vp = VideoPlayer::new(path).map_err(|e| e.to_string())?;
+            players.push(vp);
         }
+        let textures = players
+            .iter()
+            .enumerate()
+            .map(|(i, vp)| {
+                ctx.load_texture(
+                    format!("recon_video_{i}"),
+                    dynamic_image_to_color_image(vp.dynamic_image()),
+                    TextureOptions::default(),
+                )
+            })
+            .collect();
+
+        self.video_players = players;
+        self.video_texture_handles = textures;
+        self.video_cache_paths = paths;
         Ok(())
     }
 

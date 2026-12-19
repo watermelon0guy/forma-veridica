@@ -167,7 +167,7 @@ pub fn align_video_screen(app: &mut CalibrationApp, ui: &mut Ui) {
                 }
                 if ui.button("Начать калибровку").clicked() {
                     app.sync_offsets_from_players();
-
+                    app.reset_run_state();
                     app.state = CalibrationStep::Calibration;
                 }
             });

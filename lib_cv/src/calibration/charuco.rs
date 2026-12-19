@@ -458,7 +458,8 @@ pub fn refine_charuco_corners(
         }
     }
 
-    let mut refined: Vec<(usize, Point2<f32>)> = Vec::with_capacity(corners.len());
+    let raw_count = corners.len();
+    let mut refined: Vec<(usize, Point2<f32>)> = Vec::with_capacity(raw_count);
 
     for (corner_id, mut pt) in corners {
         // Compute min distance to nearest marker corner
@@ -510,7 +511,7 @@ pub fn refine_charuco_corners(
     trace!(
         "refine_charuco_corners: {} refined (from {} raw)",
         refined.len(),
-        refined.capacity()
+        raw_count
     );
     refined
 }

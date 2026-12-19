@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use calib_targets::{
@@ -64,6 +65,25 @@ impl CameraConfig {
         Self {
             video_path: video_path.to_path_buf(),
             start_time_in_seconds: 0.0,
+        }
+    }
+}
+
+/// Дополняет список камер только новыми путями, не трогая уже выбранные.
+///
+/// Существующие камеры сохраняют свои офсеты `start_time_in_seconds` (N5:
+/// повторный выбор видео раньше заменял список целиком и сбрасывал офсеты).
+pub fn append_unique_cameras(
+    cameras: &mut Vec<CameraConfig>,
+    new_paths: impl IntoIterator<Item = PathBuf>,
+) {
+    let mut known: HashSet<PathBuf> = cameras
+        .iter()
+        .map(|camera| camera.video_path.clone())
+        .collect();
+    for path in new_paths {
+        if known.insert(path.clone()) {
+            cameras.push(CameraConfig::new(&path));
         }
     }
 }
@@ -436,10 +456,39 @@ impl ReconstructionConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{CalibrationConfig, ReconstructionConfig, TrackerKind};
+    use super::{
+        CalibrationConfig, CameraConfig, ReconstructionConfig, TrackerKind,
+        append_unique_cameras,
+    };
     use lib_cv::calibration::CalibrationTarget;
     use lib_cv::dic::IcgnMode;
     use std::path::PathBuf;
+
+    #[test]
+    fn append_unique_cameras_keeps_existing_offsets_and_skips_duplicates() {
+        let mut cameras = vec![CameraConfig {
+            video_path: PathBuf::from("/tmp/cam1.avi"),
+            start_time_in_seconds: 1.25,
+        }];
+
+        append_unique_cameras(
+            &mut cameras,
+            vec![
+                PathBuf::from("/tmp/cam1.avi"),
+                PathBuf::from("/tmp/cam2.avi"),
+                PathBuf::from("/tmp/cam2.avi"),
+                PathBuf::from("/tmp/cam3.avi"),
+            ],
+        );
+
+        assert_eq!(cameras.len(), 3);
+        assert_eq!(cameras[0].video_path, PathBuf::from("/tmp/cam1.avi"));
+        assert_eq!(cameras[0].start_time_in_seconds, 1.25);
+        assert_eq!(cameras[1].video_path, PathBuf::from("/tmp/cam2.avi"));
+        assert_eq!(cameras[1].start_time_in_seconds, 0.0);
+        assert_eq!(cameras[2].video_path, PathBuf::from("/tmp/cam3.avi"));
+        assert_eq!(cameras[2].start_time_in_seconds, 0.0);
+    }
 
     fn load_from_yaml(name: &str, yaml: &str) -> Result<CalibrationConfig, Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!(

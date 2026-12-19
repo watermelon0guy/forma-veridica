@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
 use calib_targets::{
@@ -30,6 +31,8 @@ pub(crate) struct CalibrationApp {
     pub(crate) state: CalibrationStep,
     pub(crate) video_players: Vec<VideoPlayer>,
     pub(crate) video_texture_handles: Vec<TextureHandle>,
+    /// Пути, для которых сейчас открыты плееры и текстуры (инвалидация кэша 17.2).
+    pub(crate) video_cache_paths: Vec<PathBuf>,
     pub(crate) _rigs: Vec<RigView<NoMeta>>,
     pub(crate) charuco_board: CharucoBoard,
     pub(crate) charuco_board_texture_handle: Option<TextureHandle>,
@@ -74,6 +77,7 @@ impl Default for CalibrationApp {
             video_players: Vec::new(),
             _rigs: Vec::new(),
             video_texture_handles: Vec::new(),
+            video_cache_paths: Vec::new(),
             charuco_board,
             charuco_board_texture_handle: None,
             last_detected_frame_with_charuco: Vec::new(),
@@ -89,30 +93,44 @@ impl Default for CalibrationApp {
 }
 
 impl CalibrationApp {
+    /// Сбросить состояние прогона калибровки, чтобы её можно было запустить заново.
+    pub(crate) fn reset_run_state(&mut self) {
+        self.calibration_thread = None;
+        self.calibration_result_rx = None;
+        self.calibration_result = None;
+        self.calibration_error = None;
+        self.calibration_progress = Default::default();
+    }
+
     pub(crate) fn num_cameras(&self) -> usize {
         self.calibration_config.cameras.len()
     }
 
     pub(crate) fn init_videos(&mut self, ctx: &Context) -> Result<(), Box<dyn std::error::Error>> {
-        if !self.video_players.is_empty() {
+        let paths: Vec<PathBuf> = self
+            .calibration_config
+            .cameras
+            .iter()
+            .map(|camera| camera.video_path.clone())
+            .collect();
+        if self.video_players.len() == paths.len()
+            && self.video_texture_handles.len() == paths.len()
+            && self.video_cache_paths == paths
+        {
             return Ok(());
         }
 
-        let mut players = Vec::new();
-
-        for path in &self.calibration_config.cameras {
-            match VideoPlayer::new(&path.video_path) {
+        // Сначала открываем все видео локально: при ошибке любой камеры прежние
+        // плееры и текстуры остаются нетронутыми (17.3, атомарность).
+        let mut players = Vec::with_capacity(paths.len());
+        for path in &paths {
+            match VideoPlayer::new(path) {
                 Ok(vp) => players.push(vp),
                 Err(e) => return Err(format!("Проблема при создании плеера: {e}").into()),
             }
         }
 
-        self.video_players = players;
-        self.last_detected_frame_with_charuco =
-            (0..self.video_players.len()).map(|_| None).collect();
-
-        self.video_texture_handles = self
-            .video_players
+        let textures = players
             .iter()
             .enumerate()
             .map(|(i, vp)| {
@@ -123,6 +141,12 @@ impl CalibrationApp {
                 )
             })
             .collect();
+
+        self.video_players = players;
+        self.last_detected_frame_with_charuco =
+            (0..self.video_players.len()).map(|_| None).collect();
+        self.video_texture_handles = textures;
+        self.video_cache_paths = paths;
 
         Ok(())
     }
