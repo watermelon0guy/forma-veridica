@@ -396,59 +396,6 @@ pub fn calibrate_multiple_with_charuco_from_images(
     Ok(result)
 }
 
-pub fn update_rigs(
-    rigs: &mut Vec<RigView<NoMeta>>,
-    cams_imgs: &[GrayImage],
-    charuco_board: &CharucoBoard,
-    detection: &DetectionParams,
-    dataset: &DatasetParams,
-) {
-    let mut correspondences = Vec::new();
-    let num_cameras = cams_imgs.len();
-    for cam_idx in 0..num_cameras {
-        correspondences.push(correspondence_view_from_charuco(
-            charuco_board,
-            &cams_imgs[cam_idx],
-            detection,
-        ));
-    }
-
-    for opt_cv in &correspondences {
-        if let Some(cv) = opt_cv {
-            if cv.len() < dataset.min_corners_per_view {
-                return;
-            }
-        }
-    }
-
-    // Добавляем риг только если есть валидные детекции минимум с
-    // `min_cameras_per_frame` камер
-    let valid_cams = correspondences.iter().filter(|c| c.is_some()).count();
-    if valid_cams >= dataset.min_cameras_per_frame {
-        let rig_view = RigView::new(RigViewObs::new(correspondences), NoMeta);
-        rigs.push(rig_view);
-    }
-}
-
-pub fn update_correspondes_views(
-    correspondence_views: &mut Vec<Vec<Option<CorrespondenceView>>>,
-    cams_imgs: &[GrayImage],
-    charuco_board: &CharucoBoard,
-    detection: &DetectionParams,
-    dataset: &DatasetParams,
-) {
-    let mut correspondences = Vec::new();
-    let num_cameras = cams_imgs.len();
-    for cam_idx in 0..num_cameras {
-        let correspondence =
-            correspondence_view_from_charuco(charuco_board, &cams_imgs[cam_idx], detection)
-                .filter(|c| c.points_2d.len() >= dataset.min_corners_per_view);
-        correspondences.push(correspondence);
-    }
-
-    correspondence_views.push(correspondences);
-}
-
 /// Единая детекция мишени на сэмпле (N6): каждая камера детектируется ровно
 /// один раз, а результат раскладывается в интринсики и rig-датасет.
 pub fn record_calibration_sample(
@@ -469,35 +416,24 @@ pub fn record_calibration_sample(
 /// Раскладывает уже найденные покамерные наблюдения в два датасета.
 ///
 /// Интринсики получают кадр безусловно, но слабые наблюдения отбрасываются
-/// покамерно. Rig-кадр, как и раньше в `update_rigs`, не добавляется, если
-/// хотя бы одна камера видела мишень, но набрала меньше `min_corners_per_view`.
+/// покамерно. Rig-кадр добавляется, если после этого фильтра валидных камер
+/// не меньше `min_cameras_per_frame`; слабые камеры попадают в rig как `None`
+/// (8.4), поэтому одна плохая детекция не выбрасывает весь кадр.
 pub fn record_detected_views(
     rigs: &mut Vec<RigView<NoMeta>>,
     correspondence_views: &mut Vec<Vec<Option<CorrespondenceView>>>,
     raw: Vec<Option<CorrespondenceView>>,
     dataset: &DatasetParams,
 ) {
-    let views = raw
-        .iter()
-        .map(|view| {
-            view.clone()
-                .filter(|cv| cv.points_2d.len() >= dataset.min_corners_per_view)
-        })
+    let views: Vec<Option<CorrespondenceView>> = raw
+        .into_iter()
+        .map(|view| view.filter(|cv| cv.points_2d.len() >= dataset.min_corners_per_view))
         .collect();
-    correspondence_views.push(views);
-
-    if raw
-        .iter()
-        .flatten()
-        .any(|cv| cv.len() < dataset.min_corners_per_view)
-    {
-        return;
-    }
-
-    let valid_cams = raw.iter().filter(|view| view.is_some()).count();
+    let valid_cams = views.iter().filter(|view| view.is_some()).count();
     if valid_cams >= dataset.min_cameras_per_frame {
-        rigs.push(RigView::new(RigViewObs::new(raw), NoMeta));
+        rigs.push(RigView::new(RigViewObs::new(views.clone()), NoMeta));
     }
+    correspondence_views.push(views);
 }
 
 /// Порог Хубера в пикселях: остатки <= scale считаются нормальным шумом
@@ -646,6 +582,8 @@ pub fn calibrate_multiple_with_inrinsics(
         );
     }
 
+    check_rig_connectivity(&rigs, num_cameras)?;
+
     let rig_dataset = RigExtrinsicsInput::new(rigs, num_cameras)?;
     let k_vec: Vec<FxFyCxCy<f64>> = intrinsics.iter().map(|r| r.camera.intrinsics).collect();
     let d_vec: Vec<DistortionParams> = intrinsics
@@ -682,6 +620,89 @@ pub fn calibrate_multiple_with_inrinsics(
     info!("mean_reproj_error: {:.2} px", result.mean_reproj_error);
 
     Ok(result)
+}
+
+/// Проверяет связность рига по общим видам доски (8.4).
+///
+/// У каждой камеры должно быть не меньше трёх валидных rig-видов, а граф
+/// co-visibility (камеры `i` и `j` связаны, если хотя бы в одном rig-виде
+/// обе наблюдают доску) должен быть связен от камеры 0. Иначе часть рига
+/// не откалибруется: её поза не определяется без цепочки перекрытий.
+pub fn check_rig_connectivity(
+    rig_views: &[RigView<NoMeta>],
+    num_cameras: usize,
+) -> Result<(), String> {
+    if num_cameras < 2 {
+        return Err(format!(
+            "Недостаточно камер для калибровки рига: требуется минимум 2, передано {num_cameras}"
+        ));
+    }
+    if rig_views.is_empty() {
+        return Err("Нет ни одного rig-вида для проверки связности камер".to_owned());
+    }
+
+    let mut valid_views_per_camera = vec![0usize; num_cameras];
+    for view in rig_views {
+        for (camera, count) in valid_views_per_camera.iter_mut().enumerate() {
+            if view
+                .obs
+                .cameras
+                .get(camera)
+                .is_some_and(|observation| observation.is_some())
+            {
+                *count += 1;
+            }
+        }
+    }
+    for (camera, &count) in valid_views_per_camera.iter().enumerate() {
+        if count < 3 {
+            return Err(format!(
+                "Камера {camera}: только {count} валидных rig-видов (нужно минимум 3) — недостаточно для определения позы в риге"
+            ));
+        }
+    }
+
+    let mut adjacency = vec![Vec::new(); num_cameras];
+    for view in rig_views {
+        let visible: Vec<usize> = (0..num_cameras)
+            .filter(|&camera| {
+                view.obs
+                    .cameras
+                    .get(camera)
+                    .is_some_and(|observation| observation.is_some())
+            })
+            .collect();
+        for (index, &first) in visible.iter().enumerate() {
+            for &second in &visible[index + 1..] {
+                if !adjacency[first].contains(&second) {
+                    adjacency[first].push(second);
+                    adjacency[second].push(first);
+                }
+            }
+        }
+    }
+
+    let mut visited = vec![false; num_cameras];
+    let mut queue = std::collections::VecDeque::new();
+    visited[0] = true;
+    queue.push_back(0usize);
+    while let Some(camera) = queue.pop_front() {
+        for &neighbor in &adjacency[camera] {
+            if !visited[neighbor] {
+                visited[neighbor] = true;
+                queue.push_back(neighbor);
+            }
+        }
+    }
+    let unreachable: Vec<usize> = (0..num_cameras)
+        .filter(|&camera| !visited[camera])
+        .collect();
+    if !unreachable.is_empty() {
+        return Err(format!(
+            "Камеры {unreachable:?} не связаны общими видами доски с остальным ригом (нет цепочки перекрытий до камеры 0)"
+        ));
+    }
+    Ok(())
 }
 
 /// Сохраняет данные, необходимые для реконструкции, без огромного списка
@@ -930,7 +951,7 @@ mod n6_tests {
         let mut views: Vec<Vec<Option<CorrespondenceView>>> = Vec::new();
 
         // Кадр 1: одна слабая камера и одна сильная. В интринсики попадает
-        // только сильная, в rig кадр не попадает из-за слабой детекции.
+        // только сильная, в rig кадр не попадает: valid_cams = 1 < 2.
         record_detected_views(
             &mut rigs,
             &mut views,
@@ -967,6 +988,105 @@ mod n6_tests {
         assert_eq!(rigs.len(), 1);
         assert_eq!(rigs[0].obs.cameras.len(), 2);
         assert!(rigs[0].obs.cameras.iter().all(|v| v.is_some()));
+
+        // Кадр 4 (8.4): три камеры, третья видит всего 2 угла. Слабая камера
+        // становится None, но кадр попадает в rig как [Some, Some, None].
+        record_detected_views(
+            &mut rigs,
+            &mut views,
+            vec![
+                Some(make_view(8)),
+                Some(make_view(8)),
+                Some(make_view(2)),
+            ],
+            &dataset,
+        );
+        assert_eq!(views.len(), 4);
+        assert!(views[3][0].is_some());
+        assert!(views[3][1].is_some());
+        assert!(views[3][2].is_none());
+        assert_eq!(rigs.len(), 2);
+        assert_eq!(rigs[1].obs.cameras.len(), 3);
+        assert!(rigs[1].obs.cameras[0].is_some());
+        assert!(rigs[1].obs.cameras[1].is_some());
+        assert!(rigs[1].obs.cameras[2].is_none());
+    }
+}
+
+#[cfg(test)]
+mod rig_connectivity_tests {
+    use super::check_rig_connectivity;
+    use nalgebra::{Point2, Point3};
+    use vision_calibration::core::{CorrespondenceView, NoMeta, RigView, RigViewObs};
+
+    fn make_view(corners: usize) -> CorrespondenceView {
+        let points_3d = (0..corners)
+            .map(|i| Point3::new(i as f64, 0.0, 0.0))
+            .collect();
+        let points_2d = (0..corners)
+            .map(|i| Point2::new(i as f64, 0.0))
+            .collect();
+        CorrespondenceView::new(points_3d, points_2d).expect("валидный вид")
+    }
+
+    fn rig_view(visible: &[usize], num_cameras: usize) -> RigView<NoMeta> {
+        let cameras = (0..num_cameras)
+            .map(|camera| {
+                visible
+                    .contains(&camera)
+                    .then(|| make_view(8))
+            })
+            .collect();
+        RigView::new(RigViewObs::new(cameras), NoMeta)
+    }
+
+    /// 8.4: цепочка cam0-cam1-cam2 без прямого перекрытия cam0-cam2 связна.
+    #[test]
+    fn accepts_chain_of_overlaps_without_direct_cam0_cam2() {
+        let mut views = Vec::new();
+        for _ in 0..3 {
+            views.push(rig_view(&[0, 1], 3));
+        }
+        for _ in 0..3 {
+            views.push(rig_view(&[1, 2], 3));
+        }
+        assert!(check_rig_connectivity(&views, 3).is_ok());
+    }
+
+    /// 8.4: камера 2 без общих видов с остальным ригом должна называться в ошибке.
+    #[test]
+    fn rejects_isolated_camera_and_names_it() {
+        let mut views = Vec::new();
+        for _ in 0..3 {
+            views.push(rig_view(&[0, 1], 3));
+        }
+        for _ in 0..3 {
+            views.push(rig_view(&[2], 3));
+        }
+        let err = check_rig_connectivity(&views, 3)
+            .expect_err("изолированная камера 2 должна отклоняться");
+        assert!(
+            err.contains("Камеры [2]"),
+            "ожидалось перечисление изолированных камер, получено: {err}"
+        );
+    }
+
+    /// 8.4: у камеры 2 всего 2 валидных rig-вида (меньше трёх) — ошибка.
+    #[test]
+    fn rejects_camera_with_fewer_than_three_views() {
+        let mut views = Vec::new();
+        for _ in 0..3 {
+            views.push(rig_view(&[0, 1], 3));
+        }
+        for _ in 0..2 {
+            views.push(rig_view(&[1, 2], 3));
+        }
+        let err = check_rig_connectivity(&views, 3)
+            .expect_err("камера с двумя видами должна отклоняться");
+        assert!(
+            err.contains("Камера 2") && err.contains("только 2"),
+            "ожидалось сообщение о камере 2 и двух видах, получено: {err}"
+        );
     }
 }
 

@@ -192,6 +192,14 @@ impl CalibrationConfig {
             return Err("min_cameras_per_frame должен быть не меньше 2".to_owned());
         }
 
+        if self.dataset.min_cameras_per_frame > self.cameras.len() {
+            return Err(format!(
+                "min_cameras_per_frame не может превышать число камер: {} > {}",
+                self.dataset.min_cameras_per_frame,
+                self.cameras.len()
+            ));
+        }
+
         if !self.dataset.min_board_motion_px.is_finite()
             || self.dataset.min_board_motion_px < 0.0
         {
@@ -664,6 +672,20 @@ frame_step: 5
                 "ожидалась ошибка min_board_motion_px, получено: {err}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_min_cameras_per_frame_above_camera_count() {
+        let mut config = load_from_yaml("min_cameras_above_count", &charuco_yaml(5))
+            .expect("валидный конфиг");
+        config.dataset.min_cameras_per_frame = 3;
+        let err = config
+            .validate()
+            .expect_err("min_cameras_per_frame > числа камер должен отклоняться");
+        assert!(
+            err.contains("min_cameras_per_frame не может превышать число камер"),
+            "ожидалась ошибка о min_cameras_per_frame, получено: {err}"
+        );
     }
 
     fn load_reconstruction_from_yaml(

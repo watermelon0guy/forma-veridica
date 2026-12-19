@@ -3,7 +3,7 @@
 //! Здесь нет чтения видео и детекции: все функции работают с уже собранными
 //! наблюдениями (`RigView`, `CorrespondenceView`) и экспортом риг-калибровки.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use nalgebra::{
@@ -392,92 +392,160 @@ pub fn board_motion_px(
     best.unwrap_or(f32::INFINITY)
 }
 
-/// Общие углы двух камер, сопоставленные по ключу 3D-координаты доски.
+/// Копия экспорта, урезанная до подмножества камер.
 ///
-/// Возвращает тройки `(точка доски, пиксель первой камеры, пиксель второй)`.
-fn common_corners(
-    first: &CorrespondenceView,
-    second: &CorrespondenceView,
-) -> Vec<(Point3<f64>, Point2<f64>, Point2<f64>)> {
-    let mut second_by_key: HashMap<(i64, i64), usize> = HashMap::new();
-    for (index, point) in second.points_3d.iter().enumerate() {
-        second_by_key
-            .entry(board_key(point))
-            .or_insert(index);
+/// `cameras` и `cam_se3_rig` содержат только камеры из `cam_indices` (в порядке
+/// списка). `cam_se3_rig` остаётся в общей системе рига, поэтому
+/// триангулированные точки сразу получаются в системе рига — это нужно для
+/// Кабша в `evaluate_holdout_rig`.
+fn subset_export(
+    export: &RigExtrinsicsExport,
+    cam_indices: &[usize],
+) -> Option<RigExtrinsicsExport> {
+    if cam_indices.len() < 2 {
+        return None;
     }
-    let mut corners = Vec::new();
-    for (index, point) in first.points_3d.iter().enumerate() {
-        let Some(&second_index) = second_by_key.get(&board_key(point)) else {
+    let mut subset = export.clone();
+    subset.cameras = cam_indices
+        .iter()
+        .filter_map(|&index| export.cameras.get(index).cloned())
+        .collect();
+    subset.cam_se3_rig = cam_indices
+        .iter()
+        .filter_map(|&index| export.cam_se3_rig.get(index).copied())
+        .collect();
+    if subset.cameras.len() != cam_indices.len()
+        || subset.cam_se3_rig.len() != cam_indices.len()
+    {
+        return None;
+    }
+    Some(subset)
+}
+
+/// Наблюдение одного угла доски одной камерой.
+struct CornerObservation {
+    camera: usize,
+    pixel: Point2<f64>,
+}
+
+/// Угол доски и все камеры, которые его видят в rig-виде.
+struct BoardCornerObservations {
+    board: Point3<f64>,
+    observations: Vec<CornerObservation>,
+}
+
+/// Собирает углы доски rig-вида, сгруппированные по 3D-ключу доски.
+fn collect_board_corners(view: &RigView<NoMeta>) -> Vec<BoardCornerObservations> {
+    let mut corners: Vec<BoardCornerObservations> = Vec::new();
+    let mut index_by_key: HashMap<(i64, i64), usize> = HashMap::new();
+    for (camera_index, camera) in view.obs.cameras.iter().enumerate() {
+        let Some(correspondence) = camera else {
             continue;
         };
-        corners.push((
-            *point,
-            first.points_2d[index],
-            second.points_2d[second_index],
-        ));
+        for (point, pixel) in correspondence
+            .points_3d
+            .iter()
+            .zip(correspondence.points_2d.iter())
+        {
+            let key = board_key(point);
+            let index = *index_by_key.entry(key).or_insert_with(|| {
+                corners.push(BoardCornerObservations {
+                    board: *point,
+                    observations: Vec::new(),
+                });
+                corners.len() - 1
+            });
+            if corners[index]
+                .observations
+                .iter()
+                .any(|observation| observation.camera == camera_index)
+            {
+                continue;
+            }
+            corners[index].observations.push(CornerObservation {
+                camera: camera_index,
+                pixel: *pixel,
+            });
+        }
     }
     corners
 }
 
-/// Копия экспорта, урезанная до первых двух камер: для триангуляции пары.
-fn two_camera_export(export: &RigExtrinsicsExport) -> Option<RigExtrinsicsExport> {
-    if export.cameras.len() < 2 || export.cam_se3_rig.len() < 2 {
-        return None;
-    }
-    let mut two = export.clone();
-    two.cameras.truncate(2);
-    two.cam_se3_rig.truncate(2);
-    Some(two)
-}
-
-/// Углы вида, общие для камер 0 и 1, и их триангуляция.
+/// Триангулирует все углы rig-вида, видимые минимум двумя камерами.
 ///
-/// Возвращает пары `(точка доски, восстановленная 3D-точка в системе рига)`
-/// только по выжившим после гейтов триангуляции углам.
-fn triangulate_common_pair(
+/// Углы группируются по набору видящих их камер: для каждой группы строится
+/// `subset_export` и вызывается один `triangulate_points_multiple` по всем
+/// камерам, которые видят эти углы. Возвращает пары
+/// `(точка доски, восстановленная 3D-точка в системе рига)` только по
+/// выжившим после гейтов триангуляции углам.
+fn triangulate_view_corners(
     export: &RigExtrinsicsExport,
     view: &RigView<NoMeta>,
-    two: &RigExtrinsicsExport,
 ) -> Vec<(Point3<f64>, Point3<f64>)> {
-    let (Some(first), Some(second)) = (&view.obs.cameras[0], &view.obs.cameras[1]) else {
-        return Vec::new();
-    };
-    let corners = common_corners(first, second);
-    if corners.is_empty() {
-        return Vec::new();
-    }
-    let board: Vec<Point3<f64>> = corners.iter().map(|(point, _, _)| *point).collect();
-    let pixels_first: Vec<Point2<f64>> = corners.iter().map(|(_, pixel, _)| *pixel).collect();
-    let pixels_second: Vec<Point2<f64>> = corners.iter().map(|(_, _, pixel)| *pixel).collect();
-    let undistorted_first = undistort_points(&pixels_first, &export.cameras[0]);
-    let undistorted_second = undistort_points(&pixels_second, &export.cameras[1]);
-    let Ok((points_3d, mask)) = triangulate_points_multiple(
-        &[undistorted_first, undistorted_second],
-        two,
-    ) else {
-        return Vec::new();
-    };
-    let mut result = Vec::new();
-    let mut survivor = 0usize;
-    for (index, &ok) in mask.iter().enumerate() {
-        if !ok {
+    let corners = collect_board_corners(view);
+    let mut groups: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
+    for (index, corner) in corners.iter().enumerate() {
+        if corner.observations.len() < 2 {
             continue;
         }
-        let Some(point) = points_3d.get(survivor) else {
-            break;
-        };
-        survivor += 1;
-        result.push((board[index], point.p));
+        let cam_indices: Vec<usize> = corner
+            .observations
+            .iter()
+            .map(|observation| observation.camera)
+            .collect();
+        groups.entry(cam_indices).or_default().push(index);
     }
+
+    let mut result: Vec<(usize, Point3<f64>, Point3<f64>)> = Vec::new();
+    for (cam_indices, corner_indices) in &groups {
+        let Some(subset) = subset_export(export, cam_indices) else {
+            continue;
+        };
+        let mut undistorted: Vec<Vec<Point2<f64>>> = Vec::with_capacity(cam_indices.len());
+        for &camera_index in cam_indices {
+            let pixels: Vec<Point2<f64>> = corner_indices
+                .iter()
+                .map(|&index| {
+                    corners[index]
+                        .observations
+                        .iter()
+                        .find(|observation| observation.camera == camera_index)
+                        .map(|observation| observation.pixel)
+                        .expect("камера есть в группе углов")
+                })
+                .collect();
+            undistorted.push(undistort_points(&pixels, &export.cameras[camera_index]));
+        }
+        let Ok((points_3d, mask)) = triangulate_points_multiple(&undistorted, &subset) else {
+            continue;
+        };
+        let mut survivor = 0usize;
+        for (local_index, &ok) in mask.iter().enumerate() {
+            if !ok {
+                continue;
+            }
+            let Some(point) = points_3d.get(survivor) else {
+                break;
+            };
+            survivor += 1;
+            let corner_index = corner_indices[local_index];
+            result.push((corner_index, corners[corner_index].board, point.p));
+        }
+    }
+    result.sort_by_key(|(corner_index, _, _)| *corner_index);
     result
+        .into_iter()
+        .map(|(_, board, rig)| (board, rig))
+        .collect()
 }
 
 /// Оценка метрологии доски по восстановленным углам (4.3).
 ///
-/// Для каждого вида с камерами 0 и 1 общие углы триангулируются, затем по
-/// парам соседних углов (номинальное расстояние `nominal_step_mm`)
-/// собирается ошибка фактического шага, а по ковариации центрированных
-/// 3D-углов — плоскостность вида. `None`, если не измерено ни одного ребра.
+/// Для каждого вида все углы, видимые минимум двумя камерами, триангулируются
+/// по всем видящим их камерам, затем по парам соседних углов (номинальное
+/// расстояние `nominal_step_mm`) собирается ошибка фактического шага, а по
+/// ковариации центрированных 3D-углов — плоскостность вида. `None`, если не
+/// измерено ни одного ребра.
 pub fn evaluate_board_metrology(
     export: &RigExtrinsicsExport,
     views: &[RigView<NoMeta>],
@@ -487,7 +555,6 @@ pub fn evaluate_board_metrology(
     if !nominal_step_mm.is_finite() || nominal_step_mm <= 0.0 {
         return None;
     }
-    let two = two_camera_export(export)?;
     let mut signed_errors: Vec<f64> = Vec::new();
     let mut abs_errors: Vec<f64> = Vec::new();
     let mut flatness: Vec<f64> = Vec::new();
@@ -501,7 +568,7 @@ pub fn evaluate_board_metrology(
         if valid_cameras < 2 {
             continue;
         }
-        let survivors = triangulate_common_pair(export, view, &two);
+        let survivors = triangulate_view_corners(export, view);
         if survivors.len() < 2 {
             continue;
         }
@@ -769,12 +836,16 @@ fn refine_pose(
 /// репроекции по всем видимым камерам (4.2).
 ///
 /// Камеры и `cam_se3_rig` берутся из `train_export` и не оптимизируются.
+/// Вид может не содержать камеру 0: триангуляция идёт по всем камерам,
+/// которые видят каждый угол доски.
 pub fn evaluate_holdout_rig(
     train_export: &RigExtrinsicsExport,
     holdout_views: &[RigView<NoMeta>],
     train_views: usize,
 ) -> Option<HoldoutSummary> {
-    let two = two_camera_export(train_export)?;
+    if train_export.cameras.len() < 2 || train_export.cam_se3_rig.len() < 2 {
+        return None;
+    }
     let models: Vec<Option<CameraModel>> = train_export
         .cameras
         .iter()
@@ -789,7 +860,16 @@ pub fn evaluate_holdout_rig(
         if view.obs.cameras.len() < 2 {
             continue;
         }
-        let survivors = triangulate_common_pair(train_export, view, &two);
+        let valid_cameras = view
+            .obs
+            .cameras
+            .iter()
+            .filter(|camera| camera.is_some())
+            .count();
+        if valid_cameras < 2 {
+            continue;
+        }
+        let survivors = triangulate_view_corners(train_export, view);
         if survivors.len() < 4 {
             continue;
         }
@@ -1223,6 +1303,9 @@ pub fn evaluate_calibration_quality(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calibration::{
+        SolverParams, calibrate_camera, calibrate_multiple_with_inrinsics,
+    };
     use nalgebra::{Point2, Point3};
     use vision_calibration::core::{RigViewObs, NoMeta};
     use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
@@ -1267,6 +1350,70 @@ per_cam_reproj_errors: [0.0, 0.0]
         points
     }
 
+    /// Трёхкамерный риг: cam0 в начале координат, cam1 сдвинута по X на 80 мм,
+    /// cam2 — на 160 мм и повёрнута вокруг Y. Фокусные и главные точки камер
+    /// разные, чтобы тесты не опирались на одинаковые разрешения/интринсики.
+    fn synthetic_three_camera_export() -> RigExtrinsicsExport {
+        let yaml = r#"kind: rig_extrinsics
+schema_version: 1
+cameras:
+  - projection: {type: pinhole}
+    distortion: {type: brown_conrady5, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}
+    sensor: {type: identity}
+    intrinsics: {fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 400.0}
+  - projection: {type: pinhole}
+    distortion: {type: brown_conrady5, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}
+    sensor: {type: identity}
+    intrinsics: {fx: 900.0, fy: 900.0, cx: 600.0, cy: 380.0}
+  - projection: {type: pinhole}
+    distortion: {type: brown_conrady5, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}
+    sensor: {type: identity}
+    intrinsics: {fx: 1100.0, fy: 1100.0, cx: 700.0, cy: 420.0}
+cam_se3_rig:
+  - rotation: [0.0, 0.0, 0.0, 1.0]
+    translation: [0.0, 0.0, 0.0]
+  - rotation: [0.0, 0.0, 0.0, 1.0]
+    translation: [0.0, 0.0, 0.0]
+  - rotation: [0.0, 0.0, 0.0, 1.0]
+    translation: [0.0, 0.0, 0.0]
+rig_se3_target: []
+mean_reproj_error: 0.0
+per_cam_reproj_errors: [0.0, 0.0, 0.0]
+"#;
+        let mut export: RigExtrinsicsExport =
+            serde_yml::from_str(yaml).expect("синтетический трёхкамерный экспорт");
+        export.cam_se3_rig[1] = Iso3::from_parts(
+            Translation3::new(-80.0, 0.0, 0.0),
+            UnitQuaternion::identity(),
+        );
+        let rotation = UnitQuaternion::from_euler_angles(0.0, 0.08, 0.0);
+        let center = Vector3::new(160.0, 0.0, 0.0);
+        export.cam_se3_rig[2] =
+            Iso3::from_parts(Translation3::from(-(rotation * center)), rotation);
+        export
+    }
+
+    /// Детерминированные позы доски для синтетической калибровки.
+    fn calibration_poses(count: usize) -> Vec<Iso3> {
+        (0..count)
+            .map(|index| {
+                let t = index as f64;
+                Iso3::from_parts(
+                    Translation3::new(
+                        35.0 + 15.0 * (t * 0.37).sin(),
+                        5.0 + 15.0 * (t * 0.53).cos(),
+                        480.0 + 60.0 * (t * 0.31).sin(),
+                    ),
+                    UnitQuaternion::from_euler_angles(
+                        0.22 * (t * 0.41).sin(),
+                        0.22 * (t * 0.67).cos(),
+                        0.18 * (t * 0.23).sin(),
+                    ),
+                )
+            })
+            .collect()
+    }
+
     fn make_view(
         points_3d: &[Point3<f64>],
         points_2d: &[Point2<f64>],
@@ -1275,13 +1422,18 @@ per_cam_reproj_errors: [0.0, 0.0]
             .expect("валидный CorrespondenceView")
     }
 
-    fn project_view(
+    fn project_view_for(
         export: &RigExtrinsicsExport,
         pose: &Iso3,
         board: &[Point3<f64>],
+        visible_cameras: &[usize],
     ) -> RigView<NoMeta> {
         let mut cameras = Vec::new();
         for (camera_index, camera) in export.cameras.iter().enumerate() {
+            if !visible_cameras.contains(&camera_index) {
+                cameras.push(None);
+                continue;
+            }
             let model = camera.build().expect("модель камеры");
             let pose_cam_target = export.cam_se3_rig[camera_index] * *pose;
             let mut pixels = Vec::with_capacity(board.len());
@@ -1295,6 +1447,15 @@ per_cam_reproj_errors: [0.0, 0.0]
             cameras.push(Some(make_view(board, &pixels)));
         }
         RigView::new(RigViewObs::new(cameras), NoMeta)
+    }
+
+    fn project_view(
+        export: &RigExtrinsicsExport,
+        pose: &Iso3,
+        board: &[Point3<f64>],
+    ) -> RigView<NoMeta> {
+        let visible_cameras: Vec<usize> = (0..export.cameras.len()).collect();
+        project_view_for(export, pose, board, &visible_cameras)
     }
 
     fn camera_meta(index: usize, width: u32, height: u32) -> CalibratedCameraMeta {
@@ -1426,6 +1587,95 @@ per_cam_reproj_errors: [0.0, 0.0]
         let reproj = summary.reproj.expect("сводка репроекции");
         assert!(
             reproj.max < 1e-4,
+            "максимальная ошибка holdout {} px",
+            reproj.max
+        );
+    }
+
+    /// 8.4: трёхкамерный риг калибруется по цепочке перекрытий, а метрология
+    /// и holdout работают на видах (cam1, cam2) без cam0.
+    #[test]
+    fn three_camera_rig_calibration_metrology_and_holdout() {
+        let ground_truth = synthetic_three_camera_export();
+        let board = board_grid(5, 4, 20.0);
+        let poses = calibration_poses(23);
+        let mut rig_views: Vec<RigView<NoMeta>> = Vec::with_capacity(poses.len());
+        for (index, pose) in poses.iter().enumerate() {
+            let visible: &[usize] = match index {
+                // В калибровке вообще нет прямого перекрытия cam0 и cam2 —
+                // только цепочка (0, 1) и (1, 2) (8.4).
+                0..=8 => &[0, 1],
+                9..=17 => &[1, 2],
+                18 => &[0, 1, 2],
+                19 => &[1, 2],
+                20 => &[0, 1],
+                21 => &[1, 2],
+                _ => &[0, 1, 2],
+            };
+            rig_views.push(project_view_for(&ground_truth, pose, &board, visible));
+        }
+        let calibration_views = &rig_views[..18];
+        let holdout_views = &rig_views[18..];
+
+        // Интринсики каждой камеры получаем тем же путём, что и в пайплайне,
+        // из её собственных наблюдений.
+        let intrinsics = (0..3)
+            .map(|camera| {
+                let camera_views: Vec<CorrespondenceView> = calibration_views
+                    .iter()
+                    .filter_map(|view| view.obs.cameras[camera].clone())
+                    .collect();
+                calibrate_camera(camera_views, &SolverParams::default())
+                    .expect("камера должна откалиброваться")
+            })
+            .collect::<Vec<_>>();
+
+        let export = calibrate_multiple_with_inrinsics(calibration_views.to_vec(), intrinsics)
+            .expect("трёхкамерный риг должен калиброваться");
+        assert_eq!(export.cameras.len(), 3);
+        assert!(
+            export.mean_reproj_error < 1e-2,
+            "mean_reproj_error = {} px",
+            export.mean_reproj_error
+        );
+
+        // Метрология только по видам (cam1, cam2) без cam0.
+        let views_without_cam0: Vec<RigView<NoMeta>> = calibration_views
+            .iter()
+            .filter(|view| view.obs.cameras[0].is_none())
+            .cloned()
+            .collect();
+        assert_eq!(views_without_cam0.len(), 9);
+        let metrology = evaluate_board_metrology(&export, &views_without_cam0, 20.0, false)
+            .expect("метрология без cam0 должна посчитаться");
+        assert!(metrology.views_measured >= 1);
+        assert!(
+            metrology.step_abs_error_max_mm < 1e-3,
+            "максимальная ошибка шага {} мм",
+            metrology.step_abs_error_max_mm
+        );
+
+        // Holdout содержит и трёхкамерный вид, и виды без cam0.
+        assert!(
+            holdout_views.iter().any(|view| {
+                view.obs.cameras[0].is_none()
+                    && view.obs.cameras[1].is_some()
+                    && view.obs.cameras[2].is_some()
+            }),
+            "в holdout должен быть вид (cam1, cam2) без cam0"
+        );
+        assert!(
+            holdout_views
+                .iter()
+                .any(|view| view.obs.cameras.iter().all(|camera| camera.is_some())),
+            "в holdout должен быть трёхкамерный вид"
+        );
+        let holdout = evaluate_holdout_rig(&export, holdout_views, calibration_views.len())
+            .expect("holdout должен посчитаться");
+        assert_eq!(holdout.evaluated_views, holdout_views.len());
+        let reproj = holdout.reproj.expect("сводка репроекции holdout");
+        assert!(
+            reproj.max < 1e-3,
             "максимальная ошибка holdout {} px",
             reproj.max
         );

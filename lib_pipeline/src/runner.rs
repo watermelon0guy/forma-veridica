@@ -262,7 +262,7 @@ pub fn run_calibration(
         }
     }
 
-    // 16.1/16.2: порядок камер, identity и совпадение разрешения.
+    // 16.1/16.2: порядок камер, дубли путей и ненулевое разрешение.
     check_camera_inputs(&video_players, config.cameras.iter().map(|c| c.video_path.clone()))?;
 
     // Офсеты применяются при поиске пары ниже; здесь только проверяем, что они
@@ -644,7 +644,7 @@ pub fn run_reconstruction(
         .map(|cam| VideoPlayer::new(&cam.video_path).map_err(|err| err.to_string()))
         .collect::<Result<_, _>>()?;
 
-    // 16.1/16.2: порядок камер, identity и совпадение разрешения.
+    // 16.1/16.2: порядок камер, дубли путей и ненулевое разрешение.
     check_camera_inputs(&players, config.cameras.iter().map(|c| c.video_path.clone()))?;
     // 16.1: рядом логируем имена видео калибровки и реконструкции по камерам.
     log_camera_order(calibration, &config.cameras);
@@ -1455,8 +1455,11 @@ pub fn run_reconstruction(
 }
 
 /// Проверки перед прогоном: камеры должны смотреть разные файлы и иметь
-/// одинаковое разрешение (16.1/16.2). Порядок камер логируется — он обязан
-/// совпадать с порядком в конфиге калибровки.
+/// ненулевое разрешение (16.1/16.2). Совпадение разрешений между камерами не
+/// требуется: каждая камера при реконструкции сверяется со своим
+/// `CalibrationMetadata.cameras[i].(width, height)` в `check_calibration_resolution`.
+/// Порядок камер логируется — он обязан совпадать с порядком в конфиге
+/// калибровки.
 fn check_camera_inputs(
     players: &[VideoPlayer],
     paths: impl Iterator<Item = std::path::PathBuf>,
@@ -1478,9 +1481,12 @@ fn check_camera_inputs(
             }
         }
     }
-    let sizes: Vec<(u32, u32)> = players.iter().map(|p| p.size()).collect();
-    if sizes.windows(2).any(|w| w[0] != w[1]) {
-        return Err(format!("Разрешения видео не совпадают: {sizes:?}"));
+    for (index, (width, height)) in players.iter().map(|player| player.size()).enumerate() {
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "Камера {index}: нулевое разрешение видео {width}x{height}"
+            ));
+        }
     }
     Ok(())
 }
