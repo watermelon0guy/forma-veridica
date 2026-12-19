@@ -6,6 +6,7 @@ use calib_targets::{
     charuco::{CharucoBoard, CharucoCorner, CharucoDetection, CharucoParams},
     core::GridAlignment,
     detect::{detect_charuco_best, gray_view},
+    printable::ChessboardTargetSpec,
 };
 use image::GrayImage;
 use log::{debug, info, trace, warn};
@@ -33,9 +34,17 @@ use crate::calibration::charuco::{
 };
 
 pub mod charuco;
+pub mod chessboard;
 pub mod params;
 
 pub use params::{DatasetParams, DetectionParams, SolverParams};
+
+/// Калибровочная мишень, поддерживаемая пайплайном.
+#[derive(Debug, Clone)]
+pub enum CalibrationTarget {
+    Charuco(CharucoBoard),
+    Chessboard(ChessboardTargetSpec),
+}
 
 pub fn get_charuco_grid_first(
     charuco_board: &CharucoBoard,
@@ -229,6 +238,21 @@ pub fn correspondence_view_from_charuco(
     }
 }
 
+pub fn detect_target_correspondences(
+    target: &CalibrationTarget,
+    img: &GrayImage,
+    detection: &DetectionParams,
+) -> Option<CorrespondenceView> {
+    match target {
+        CalibrationTarget::Charuco(board) => {
+            correspondence_view_from_charuco(board, img, detection)
+        }
+        CalibrationTarget::Chessboard(spec) => {
+            chessboard::correspondence_view_from_chessboard(spec, img)
+        }
+    }
+}
+
 pub fn corr_views_to_view_no_meta(corr_views: Vec<CorrespondenceView>) -> Vec<View<NoMeta>> {
     corr_views
         .into_iter()
@@ -333,6 +357,57 @@ pub fn update_correspondes_views(
     }
 
     correspondence_views.push(correspondences);
+}
+
+/// Единая детекция мишени на сэмпле (N6): каждая камера детектируется ровно
+/// один раз, а результат раскладывается в интринсики и rig-датасет.
+pub fn record_calibration_sample(
+    rigs: &mut Vec<RigView<NoMeta>>,
+    correspondence_views: &mut Vec<Vec<Option<CorrespondenceView>>>,
+    cams_imgs: &[GrayImage],
+    target: &CalibrationTarget,
+    detection: &DetectionParams,
+    dataset: &DatasetParams,
+) {
+    let raw: Vec<Option<CorrespondenceView>> = cams_imgs
+        .iter()
+        .map(|img| detect_target_correspondences(target, img, detection))
+        .collect();
+    record_detected_views(rigs, correspondence_views, raw, dataset);
+}
+
+/// Раскладывает уже найденные покамерные наблюдения в два датасета.
+///
+/// Интринсики получают кадр безусловно, но слабые наблюдения отбрасываются
+/// покамерно. Rig-кадр, как и раньше в `update_rigs`, не добавляется, если
+/// хотя бы одна камера видела мишень, но набрала меньше `min_corners_per_view`.
+pub fn record_detected_views(
+    rigs: &mut Vec<RigView<NoMeta>>,
+    correspondence_views: &mut Vec<Vec<Option<CorrespondenceView>>>,
+    raw: Vec<Option<CorrespondenceView>>,
+    dataset: &DatasetParams,
+) {
+    let views = raw
+        .iter()
+        .map(|view| {
+            view.clone()
+                .filter(|cv| cv.points_2d.len() >= dataset.min_corners_per_view)
+        })
+        .collect();
+    correspondence_views.push(views);
+
+    if raw
+        .iter()
+        .flatten()
+        .any(|cv| cv.len() < dataset.min_corners_per_view)
+    {
+        return;
+    }
+
+    let valid_cams = raw.iter().filter(|view| view.is_some()).count();
+    if valid_cams >= dataset.min_cameras_per_frame {
+        rigs.push(RigView::new(RigViewObs::new(raw), NoMeta));
+    }
 }
 
 /// Порог Хубера в пикселях: остатки <= scale считаются нормальным шумом
@@ -538,9 +613,6 @@ pub fn load_calibration_from_yaml(
     path: &Path,
 ) -> Result<RigExtrinsicsExport, Box<dyn std::error::Error>> {
     let yaml = std::fs::read_to_string(path)?;
-    // Старые файлы могли быть сохранены с десятками тысяч подробных
-    // per-feature residuals. Они не нужны реконструкции и не помещаются в
-    // жёсткий лимит YAML-парсера, поэтому удаляем блок до десериализации.
     let compact_yaml = remove_top_level_yaml_field(&yaml, "per_feature_residuals");
     let export: RigExtrinsicsExport = serde_yml::from_str(&compact_yaml)?;
     Ok(export)
@@ -601,9 +673,8 @@ mod robust_loss_tests {
     use super::{RIG_ROBUST_LOSS_SCALE_PX, new_rig_session};
     use vision_calibration::optim::RobustLoss;
 
-    /// 8.1: солвер обязан работать с робастной потерей, а не с суммой квадратов.
-    /// Шаги пайплайна берут loss из конфига сессии (steps.rs:348/398/670/708),
-    /// поэтому достаточно проверить конфиг — бегущий солвер здесь не нужен.
+    /// 8.1: солвер обязан работать с робастной потерей, а не с суммой квадратов,
+    /// и не пере-оптимизировать интринсики в rig BA.
     #[test]
     fn rig_session_uses_huber_by_default() {
         let session = new_rig_session().expect("сессия создаётся");
@@ -617,5 +688,71 @@ mod robust_loss_tests {
             other => panic!("ожидался Huber, получено {other:?}"),
         }
         assert!(!cfg.rig.refine_intrinsics);
+    }
+}
+
+#[cfg(test)]
+mod n6_tests {
+    use super::{DatasetParams, record_detected_views};
+    use nalgebra::{Point2, Point3};
+    use vision_calibration::core::{CorrespondenceView, NoMeta, RigView};
+
+    fn make_view(corners: usize) -> CorrespondenceView {
+        let points_3d = (0..corners)
+            .map(|i| Point3::new(i as f64, 0.0, 0.0))
+            .collect();
+        let points_2d = (0..corners)
+            .map(|i| Point2::new(i as f64, 0.0))
+            .collect();
+        CorrespondenceView::new(points_3d, points_2d).expect("валидный вид")
+    }
+
+    #[test]
+    fn record_detected_views_matches_intrinsics_and_rig_semantics() {
+        let dataset = DatasetParams {
+            min_corners_per_view: 4,
+            min_cameras_per_frame: 2,
+        };
+        let mut rigs: Vec<RigView<NoMeta>> = Vec::new();
+        let mut views: Vec<Vec<Option<CorrespondenceView>>> = Vec::new();
+
+        // Кадр 1: одна слабая камера и одна сильная. В интринсики попадает
+        // только сильная, в rig кадр не попадает из-за слабой детекции.
+        record_detected_views(
+            &mut rigs,
+            &mut views,
+            vec![Some(make_view(2)), Some(make_view(8))],
+            &dataset,
+        );
+        assert_eq!(views.len(), 1);
+        assert!(views[0][0].is_none());
+        assert_eq!(views[0][1].as_ref().map(|v| v.len()), Some(8));
+        assert!(rigs.is_empty());
+
+        // Кадр 2: одна сильная камера при min_cameras_per_frame = 2.
+        // В интринсики кадр попадает, в rig — нет.
+        record_detected_views(
+            &mut rigs,
+            &mut views,
+            vec![Some(make_view(8)), None],
+            &dataset,
+        );
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[1][0].as_ref().map(|v| v.len()), Some(8));
+        assert!(views[1][1].is_none());
+        assert!(rigs.is_empty());
+
+        // Кадр 3: две сильные камеры попадают в оба датасета.
+        record_detected_views(
+            &mut rigs,
+            &mut views,
+            vec![Some(make_view(8)), Some(make_view(8))],
+            &dataset,
+        );
+        assert_eq!(views.len(), 3);
+        assert!(views[2].iter().all(|v| v.is_some()));
+        assert_eq!(rigs.len(), 1);
+        assert_eq!(rigs[0].obs.cameras.len(), 2);
+        assert!(rigs[0].obs.cameras.iter().all(|v| v.is_some()));
     }
 }

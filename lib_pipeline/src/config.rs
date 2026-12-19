@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use calib_targets::printable::CharucoTargetSpec;
-use lib_cv::calibration::{DatasetParams, DetectionParams, SolverParams};
+use calib_targets::{
+    charuco::CharucoBoard,
+    printable::{CharucoTargetSpec, ChessboardTargetSpec},
+};
+use lib_cv::calibration::{CalibrationTarget, DatasetParams, DetectionParams, SolverParams};
 use serde::{Deserialize, Serialize};
 
 
@@ -34,9 +37,18 @@ pub struct CalibrationConfig {
     /// Как спаривать кадры камер по времени.
     #[serde(default)]
     pub sampling: SamplingParams,
-    pub charuco_board: CharucoTargetSpec,
+    /// ChArUco-мишень. Ровно одна из мишеней (`charuco_board`/`chessboard`)
+    /// должна быть задана.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charuco_board: Option<CharucoTargetSpec>,
+    /// Шахматная доска. Ровно одна из мишеней должна быть задана.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chessboard: Option<ChessboardTargetSpec>,
+    #[serde(default)]
     pub detection: DetectionParams,
+    #[serde(default)]
     pub dataset: DatasetParams,
+    #[serde(default)]
     pub solver: SolverParams,
 }
 
@@ -57,8 +69,13 @@ impl CameraConfig {
 
 impl CalibrationConfig {
     pub fn new(charuco_board: CharucoTargetSpec) -> Self {
+        Self::new_charuco(charuco_board)
+    }
+
+    pub fn new_charuco(charuco_board: CharucoTargetSpec) -> Self {
         Self {
-            charuco_board,
+            charuco_board: Some(charuco_board),
+            chessboard: None,
             detection: DetectionParams::default(),
             dataset: DatasetParams::default(),
             solver: SolverParams::default(),
@@ -69,7 +86,67 @@ impl CalibrationConfig {
         }
     }
 
+    pub fn new_chessboard(chessboard: ChessboardTargetSpec) -> Self {
+        Self {
+            charuco_board: None,
+            chessboard: Some(chessboard),
+            detection: DetectionParams::default(),
+            dataset: DatasetParams::default(),
+            solver: SolverParams::default(),
+            cameras: Vec::new(),
+            output_path: PathBuf::default(),
+            frame_step: 5,
+            sampling: SamplingParams::default(),
+        }
+    }
+
+    pub fn build_target(&self) -> Result<CalibrationTarget, String> {
+        match (&self.charuco_board, &self.chessboard) {
+            (Some(spec), None) => {
+                let board = CharucoBoard::new(spec.to_board_spec())
+                    .map_err(|e| format!("Неправильные данные Charuco-доски: {e}"))?;
+                Ok(CalibrationTarget::Charuco(board))
+            }
+            (None, Some(spec)) => {
+                lib_cv::calibration::chessboard::validate_chessboard_spec(spec)?;
+                Ok(CalibrationTarget::Chessboard(spec.clone()))
+            }
+            (Some(_), Some(_)) => {
+                Err("В конфиге указаны две мишени сразу: оставьте только одну".to_owned())
+            }
+            (None, None) => {
+                Err("В конфиге не указана калибровочная мишень".to_owned())
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        match (&self.charuco_board, &self.chessboard) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "В конфиге указаны две мишени сразу: нужна ровно одна (ChArUco или шахматная доска)"
+                        .to_owned(),
+                );
+            }
+            (None, None) => {
+                return Err(
+                    "Не выбрана калибровочная мишень: нужна ChArUco-доска или шахматная доска"
+                        .to_owned(),
+                );
+            }
+            (Some(spec), None) => {
+                CharucoBoard::new(spec.to_board_spec())
+                    .map_err(|e| format!("Неправильные данные Charuco-доски: {e}"))?;
+            }
+            (None, Some(spec)) => {
+                lib_cv::calibration::chessboard::validate_chessboard_spec(spec)?;
+            }
+        }
+
+        if self.detection.refine_window_px == 0 {
+            return Err("refine_window_px должен быть больше нуля".to_owned());
+        }
+
         if self.cameras.len() < 2 {
             return Err("Нужно минимум две камеры".to_owned());
         }
@@ -313,5 +390,161 @@ impl ReconstructionConfig {
         let config: Self = serde_yml::from_reader(file)?;
         config.validate()?;
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CalibrationConfig;
+    use lib_cv::calibration::CalibrationTarget;
+    use std::path::PathBuf;
+
+    fn load_from_yaml(name: &str, yaml: &str) -> Result<CalibrationConfig, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "forma_veridica_config_test_{}_{}",
+            std::process::id(),
+            name
+        ));
+        std::fs::create_dir_all(&dir).expect("временный каталог");
+        let path: PathBuf = dir.join("config.yaml");
+        std::fs::write(&path, yaml).expect("запись YAML");
+        let result = CalibrationConfig::load_yaml(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    fn charuco_yaml(refine_window_px: u32) -> String {
+        format!(
+            r#"cameras:
+  - video_path: /tmp/cam1.avi
+    start_time_in_seconds: 0.0
+  - video_path: /tmp/cam2.avi
+    start_time_in_seconds: 0.0
+output_path: ""
+frame_step: 5
+charuco_board:
+  rows: 11
+  cols: 8
+  square_size_mm: 20.0
+  marker_size_rel: 0.55
+  dictionary: DICT_6X6_100
+  marker_layout: opencv_charuco
+  border_bits: 1
+detection:
+  border_px: 3.0
+  min_size_rel: 0.6000000238418579
+  max_size_rel: 1.399999976158142
+  refine_window_px: {refine_window_px}
+  refine_iterations: 30
+  refine_epsilon: 0.10000000149011612
+  min_border_score: 0.75
+  min_markers_per_corner: 2
+  corner_border_margin_px: 2.0
+dataset:
+  min_corners_per_view: 20
+  min_cameras_per_frame: 2
+solver:
+  max_reproj_error: 2.0
+  min_points_per_view: 4
+  remove_sparse_views: true
+"#
+        )
+    }
+
+    fn chessboard_yaml(inner_rows: u32, inner_cols: u32) -> String {
+        format!(
+            r#"cameras:
+  - video_path: /tmp/cam1.avi
+    start_time_in_seconds: 0.0
+  - video_path: /tmp/cam2.avi
+    start_time_in_seconds: 0.0
+output_path: ""
+frame_step: 5
+chessboard:
+  inner_rows: {inner_rows}
+  inner_cols: {inner_cols}
+  square_size_mm: 1.5
+"#
+        )
+    }
+
+    #[test]
+    fn loads_legacy_charuco_yaml_without_sampling() {
+        let config = load_from_yaml("legacy_charuco", &charuco_yaml(5))
+            .expect("старый формат ChArUco YAML должен загружаться");
+        assert!(config.charuco_board.is_some());
+        assert!(config.chessboard.is_none());
+        let spec = config.charuco_board.as_ref().expect("ChArUco-спека");
+        assert_eq!(spec.rows, 11);
+        assert_eq!(spec.cols, 8);
+        assert_eq!(config.dataset.min_corners_per_view, 20);
+        assert_eq!(config.detection.refine_window_px, 5);
+        assert!(matches!(
+            config.build_target(),
+            Ok(CalibrationTarget::Charuco(_))
+        ));
+    }
+
+    #[test]
+    fn loads_chessboard_yaml_without_detection() {
+        let config = load_from_yaml("chessboard_no_detection", &chessboard_yaml(8, 11))
+            .expect("новый формат шахматки должен загружаться без секции detection");
+        assert!(config.charuco_board.is_none());
+        let spec = config.chessboard.as_ref().expect("шахматная спека");
+        assert_eq!(spec.inner_rows, 8);
+        assert_eq!(spec.inner_cols, 11);
+        assert!((spec.square_size_mm - 1.5).abs() < 1e-12);
+        // Отсутствующие секции заполняются значениями по умолчанию.
+        assert_eq!(config.detection.refine_window_px, 5);
+        assert_eq!(config.dataset.min_cameras_per_frame, 2);
+        assert_eq!(config.solver.max_reproj_error, 2.0);
+        assert!(matches!(
+            config.build_target(),
+            Ok(CalibrationTarget::Chessboard(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_config_with_both_or_no_targets() {
+        let both = format!(
+            "{}\n{}",
+            chessboard_yaml(8, 11),
+            "charuco_board:\n  rows: 11\n  cols: 8\n  square_size_mm: 20.0\n  marker_size_rel: 0.55\n  dictionary: DICT_6X6_100\n  marker_layout: opencv_charuco\n  border_bits: 1\n"
+        );
+        let both_err = load_from_yaml("both_targets", &both).expect_err("две мишени недопустимы");
+        assert!(both_err.to_string().contains("две мишени"));
+
+        let none = r#"cameras:
+  - video_path: /tmp/cam1.avi
+    start_time_in_seconds: 0.0
+  - video_path: /tmp/cam2.avi
+    start_time_in_seconds: 0.0
+output_path: ""
+frame_step: 5
+"#;
+        let none_err = load_from_yaml("no_target", none).expect_err("без мишени нельзя");
+        assert!(none_err.to_string().contains("Не выбрана"));
+    }
+
+    #[test]
+    fn rejects_symmetric_chessboard() {
+        for (rows, cols, name) in [(8, 8, "square_8x8"), (10, 8, "even_10x8")] {
+            let err = load_from_yaml(name, &chessboard_yaml(rows, cols))
+                .expect_err("симметричная шахматка недопустима");
+            assert!(
+                err.to_string().contains("чётност"),
+                "ожидалась ошибка о разной чётности, получено: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_zero_refine_window_n17() {
+        let err = load_from_yaml("n17_refine_window", &charuco_yaml(0))
+            .expect_err("refine_window_px = 0 должен отклоняться");
+        assert!(
+            err.to_string().contains("refine_window_px"),
+            "ожидалась ошибка N17, получено: {err}"
+        );
     }
 }

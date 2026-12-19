@@ -16,16 +16,24 @@ pub fn advanced_params_window(app: &mut CalibrationApp, ui: &Ui) {
         .collapsible(false)
         .open(&mut app.advanced_params_open)
         .show(ui.ctx(), |ui| {
-            detection_params_ui(&mut app.calibration_config.detection, ui);
+            let is_charuco = app.calibration_config.charuco_board.is_some();
+            detection_params_ui(&mut app.calibration_config.detection, ui, is_charuco);
             dataset_params_ui(&mut app.calibration_config.dataset, ui);
             solver_params_ui(&mut app.calibration_config.solver, ui);
         });
 }
 
-pub fn detection_params_ui(params: &mut DetectionParams, ui: &mut Ui) {
+pub fn detection_params_ui(params: &mut DetectionParams, ui: &mut Ui, is_charuco: bool) {
     CollapsingHeader::new("Детекция (ArUco/ChArUco)")
         .default_open(true)
         .show(ui, |ui| {
+            if !is_charuco {
+                ui.label(
+                    "Эти параметры относятся только к ChArUco-доске и для шахматной доски \
+                     не используются.",
+                );
+                return;
+            }
             drag_f32(
                 ui,
                 "Отступ от границы кадра, px",
@@ -99,7 +107,7 @@ pub fn dataset_params_ui(params: &mut DatasetParams, ui: &mut Ui) {
             drag_usize(
                 ui,
                 "Мин. углов на камеру",
-                "Минимальное число углов ChArUco на камеру, чтобы детекция попала в датасет",
+                "Минимальное число углов мишени на камеру, чтобы детекция попала в датасет",
                 &mut params.min_corners_per_view,
                 4..=60,
             );

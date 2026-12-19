@@ -1,6 +1,5 @@
-use calib_targets::charuco::CharucoBoard;
 use lib_cv::calibration::{
-    calibrate_camera, calibrate_multiple_with_inrinsics, update_correspondes_views, update_rigs,
+    calibrate_camera, calibrate_multiple_with_inrinsics, record_calibration_sample,
 };
 use lib_cv::reconstruction::{
     MatchOptions, PointCloud, add_color_to_point_cloud, filter_matches_by_epipolar,
@@ -217,8 +216,7 @@ pub fn run_calibration(
     if config.frame_step == 0 {
         return Err("frame_step должен быть больше нуля".into());
     }
-    let charuco_board = CharucoBoard::new(config.charuco_board.to_board_spec())
-        .map_err(|e| format!("Неправильные данные Charuco-доски в конфиге: {e}"))?;
+    let target = config.build_target()?;
 
     let mut img_rigs: Vec<RigView<NoMeta>> = Vec::new();
     // это набор обнаруженных точек на каждой камере ОТДЕЛЬНО
@@ -302,17 +300,11 @@ pub fn run_calibration(
                         .unwrap_or(0.0);
                     on_progress((done / span).clamp(0.0, 1.0) as f32);
                 }
-                update_rigs(
+                record_calibration_sample(
                     &mut img_rigs,
-                    &cams_imgs,
-                    &charuco_board,
-                    &config.detection,
-                    &config.dataset,
-                );
-                update_correspondes_views(
                     &mut correspondence_views,
                     &cams_imgs,
-                    &charuco_board,
+                    &target,
                     &config.detection,
                     &config.dataset,
                 );

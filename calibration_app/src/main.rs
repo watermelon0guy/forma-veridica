@@ -1,4 +1,7 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 mod app;
 mod ui;
@@ -49,6 +52,8 @@ fn main() -> ExitCode {
 fn run_cli(config_path: PathBuf, output_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = CalibrationConfig::load_yaml(&config_path)
         .map_err(|e| format!("Ошибка загрузки конфига: {}", e))?;
+    validate_cli_output_path(&output_path)
+        .map_err(|e| format!("Некорректный путь сохранения: {}", e))?;
     config.output_path = output_path;
     let mut last_printed = 0u8;
     let mut on_progress = |p: f32| {
@@ -70,6 +75,30 @@ fn run_cli(config_path: PathBuf, output_path: PathBuf) -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// N19: проверяет путь вывода до запуска калибровки, чтобы не потерять
+/// результат после долгого прогона из-за отсутствующего каталога.
+fn validate_cli_output_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("Путь сохранения калибровки не должен быть пустым".to_owned());
+    }
+    if path.is_dir() {
+        return Err(format!(
+            "Путь сохранения {} является каталогом",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Err(format!(
+            "Каталог для сохранения {} не существует",
+            parent.display()
+        ));
+    }
+    Ok(())
+}
+
 fn run_gui() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -83,4 +112,38 @@ fn run_gui() -> Result<(), eframe::Error> {
         options,
         Box::new(|_cc| Ok(Box::new(app::CalibrationApp::default()))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_cli_output_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn validate_cli_output_path_checks_parent_and_directory() {
+        let base = std::env::temp_dir().join(format!(
+            "forma_veridica_n19_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).expect("временный каталог");
+
+        let missing_parent: PathBuf = base.join("missing").join("calibration.yaml");
+        assert!(
+            validate_cli_output_path(&missing_parent).is_err(),
+            "несуществующий родительский каталог должен отклоняться"
+        );
+
+        assert!(
+            validate_cli_output_path(&base).is_err(),
+            "путь-каталог должен отклоняться"
+        );
+
+        let valid_file = base.join("calibration.yaml");
+        assert!(
+            validate_cli_output_path(&valid_file).is_ok(),
+            "валидный файл в существующем каталоге должен приниматься"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

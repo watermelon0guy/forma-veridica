@@ -1,5 +1,9 @@
+use calib_targets::{charuco::CharucoDetection, chessboard::ChessboardDetection};
 use eframe::egui::{CentralPanel, Frame, Grid, ScrollArea, Ui, vec2};
-use lib_cv::{calibration::get_charuco_marker_first, utils::draw_charuco_detection};
+use lib_cv::{
+    calibration::{chessboard::detect_chessboard_canonical, get_charuco_marker_first},
+    utils::{draw_charuco_detection, draw_chessboard_detection},
+};
 use lib_ui::utils::set_color_image_to_texture_handle;
 use log::warn;
 
@@ -10,6 +14,12 @@ use crate::{
         components::render_video_card_with_buttons,
     },
 };
+
+/// Результат детекции активной мишени для экрана выравнивания.
+pub(crate) enum TargetPreview {
+    Charuco(CharucoDetection),
+    Chessboard(ChessboardDetection),
+}
 
 pub fn align_video_screen(app: &mut CalibrationApp, ui: &mut Ui) {
     if let Err(e) = app.init_videos(ui.ctx()) {
@@ -32,12 +42,21 @@ pub fn align_video_screen(app: &mut CalibrationApp, ui: &mut Ui) {
         }
 
         let should_detect: bool = match &app.last_detected_frame_with_charuco[i] {
-            Some(cached) if cached.frame == vp.current_frame() => match &cached.charuco_data {
-                Some(detection_res) => {
-                    let img_with_charuco =
-                        draw_charuco_detection(vp.dynamic_image(), &detection_res);
+            Some(cached) if cached.frame == vp.current_frame() => match &cached.preview {
+                Some(TargetPreview::Charuco(detection_res)) => {
+                    let img_with_detection =
+                        draw_charuco_detection(vp.dynamic_image(), detection_res);
                     set_color_image_to_texture_handle(
-                        &img_with_charuco,
+                        &img_with_detection,
+                        &mut app.video_texture_handles[i],
+                    );
+                    continue;
+                }
+                Some(TargetPreview::Chessboard(detection_res)) => {
+                    let img_with_detection =
+                        draw_chessboard_detection(vp.dynamic_image(), detection_res);
+                    set_color_image_to_texture_handle(
+                        &img_with_detection,
                         &mut app.video_texture_handles[i],
                     );
                     continue;
@@ -55,18 +74,35 @@ pub fn align_video_screen(app: &mut CalibrationApp, ui: &mut Ui) {
 
         if should_detect {
             let gray_img = vp.dynamic_image().to_luma8();
-            let detection_result = get_charuco_marker_first(
-                &app.charuco_board,
-                &gray_img,
-                &app.calibration_config.detection,
-            );
+            let detection_result =
+                if let Some(spec) = &app.calibration_config.chessboard {
+                    detect_chessboard_canonical(spec, &gray_img)
+                        .map(TargetPreview::Chessboard)
+                } else if app.calibration_config.charuco_board.is_some() {
+                    get_charuco_marker_first(
+                        &app.charuco_board,
+                        &gray_img,
+                        &app.calibration_config.detection,
+                    )
+                    .map(TargetPreview::Charuco)
+                } else {
+                    None
+                };
 
             match &detection_result {
-                Some(detection_res) => {
-                    let img_with_charuco =
-                        draw_charuco_detection(vp.dynamic_image(), &detection_res);
+                Some(TargetPreview::Charuco(detection_res)) => {
+                    let img_with_detection =
+                        draw_charuco_detection(vp.dynamic_image(), detection_res);
                     set_color_image_to_texture_handle(
-                        &img_with_charuco,
+                        &img_with_detection,
+                        &mut app.video_texture_handles[i],
+                    );
+                }
+                Some(TargetPreview::Chessboard(detection_res)) => {
+                    let img_with_detection =
+                        draw_chessboard_detection(vp.dynamic_image(), detection_res);
+                    set_color_image_to_texture_handle(
+                        &img_with_detection,
                         &mut app.video_texture_handles[i],
                     );
                 }
@@ -75,20 +111,20 @@ pub fn align_video_screen(app: &mut CalibrationApp, ui: &mut Ui) {
                         vp.dynamic_image(),
                         &mut app.video_texture_handles[i],
                     );
-                    warn!("Ошибка при обнаружении Charuco в видео {}", i);
+                    warn!("Мишень не обнаружена в видео {}", i);
                 }
             }
 
             app.last_detected_frame_with_charuco[i] = Some(FrameWithCharucoData {
                 frame: vp.current_frame(),
-                charuco_data: detection_result,
+                preview: detection_result,
             });
         }
     }
     CentralPanel::default().show(ui, |ui| {
         Frame::NONE.show(ui, |ui| {
             let num_columns = ((total as f32).sqrt().ceil() as usize).min(total);
-            let num_rows = (total + num_columns - 1) / num_columns;
+            let num_rows = total.div_ceil(num_columns);
             let cell_width = ui.available_width() / num_columns as f32 - PADDING / 2.0;
             let cell_height = ui.available_height() / num_rows as f32 - PADDING / 2.0;
             let cell_size = vec2(cell_width, cell_height);
@@ -112,7 +148,7 @@ pub fn align_video_screen(app: &mut CalibrationApp, ui: &mut Ui) {
                             }
                         }
                     });
-                ui.checkbox(&mut app.draw_charuco_results, "Рисовать ChAruco маркеры");
+                ui.checkbox(&mut app.draw_charuco_results, "Рисовать результаты детекции");
                 if ui.button("⚙ Дополнительные параметры").clicked() {
                     app.advanced_params_open = !app.advanced_params_open;
                 }

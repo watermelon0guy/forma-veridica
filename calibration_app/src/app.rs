@@ -2,10 +2,10 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use calib_targets::{
     aruco::builtins::DICT_6X6_100,
-    charuco::{CharucoBoard, CharucoDetection, MarkerLayout::OpenCvCharuco},
+    charuco::{CharucoBoard, MarkerLayout::OpenCvCharuco},
     printable::{
-        CharucoTargetSpec, GeneratedTargetBundle, PageSpec, PrintableTargetDocument,
-        render_target_bundle,
+        CharucoTargetSpec, ChessboardTargetSpec, GeneratedTargetBundle, PageSpec,
+        PrintableTargetDocument, TargetSpec, render_target_bundle,
     },
 };
 use eframe::{
@@ -22,6 +22,7 @@ use vision_calibration::{
 };
 
 use crate::ui::render_content;
+use crate::ui::align_videos_screen::TargetPreview;
 use lib_cv::video::VideoPlayer;
 
 pub(crate) struct CalibrationApp {
@@ -51,7 +52,7 @@ pub(crate) struct CalibrationProgress {
 
 pub(crate) struct FrameWithCharucoData {
     pub(crate) frame: u64,
-    pub(crate) charuco_data: Option<CharucoDetection>,
+    pub(crate) preview: Option<TargetPreview>,
 }
 
 pub(crate) enum CalibrationStep {
@@ -63,14 +64,12 @@ pub(crate) enum CalibrationStep {
 
 impl Default for CalibrationApp {
     fn default() -> Self {
-        let charuco_target_spec = CharucoTargetSpec::new(11, 8, 20.0, 0.55, DICT_6X6_100)
-            .with_marker_layout(OpenCvCharuco)
-            .with_border_bits(1);
+        let charuco_target_spec = default_charuco_spec();
         let charuco_board = CharucoBoard::new(charuco_target_spec.to_board_spec())
             .expect("Неправильные даненые по умолчанию для Charuco");
 
         Self {
-            calibration_config: CalibrationConfig::new(charuco_target_spec),
+            calibration_config: CalibrationConfig::new_charuco(charuco_target_spec),
             state: CalibrationStep::SetupCharucoBoard,
             video_players: Vec::new(),
             _rigs: Vec::new(),
@@ -129,8 +128,9 @@ impl CalibrationApp {
     }
 
     pub(crate) fn update_board_from_spec(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        self.charuco_board =
-            CharucoBoard::new(self.calibration_config.charuco_board.to_board_spec())?;
+        if let Some(spec) = &self.calibration_config.charuco_board {
+            self.charuco_board = CharucoBoard::new(spec.to_board_spec())?;
+        }
         Ok(())
     }
 
@@ -207,6 +207,38 @@ pub(crate) fn charuco_target_spec_to_bundle(
     Ok(render_target_bundle(&document)?)
 }
 
+pub(crate) fn default_charuco_spec() -> CharucoTargetSpec {
+    CharucoTargetSpec::new(11, 8, 20.0, 0.55, DICT_6X6_100)
+        .with_marker_layout(OpenCvCharuco)
+        .with_border_bits(1)
+}
+
+pub(crate) fn default_chessboard_spec() -> ChessboardTargetSpec {
+    ChessboardTargetSpec::new(8, 11, 20.0)
+}
+
+pub(crate) fn chessboard_target_spec_to_bundle(
+    chessboard_target_spec: &ChessboardTargetSpec,
+    dpi: u32,
+    page_spec: PageSpec,
+) -> Result<GeneratedTargetBundle, Box<dyn std::error::Error>> {
+    let mut document =
+        PrintableTargetDocument::new(TargetSpec::Chessboard(chessboard_target_spec.clone()));
+    document.render.png_dpi = dpi;
+    document.page = page_spec;
+    Ok(render_target_bundle(&document)?)
+}
+
+pub(crate) fn chessboard_target_spec_to_dynamic_image(
+    chessboard_target_spec: &ChessboardTargetSpec,
+    dpi: u32,
+    page_spec: PageSpec,
+) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
+    // Для превью pHYs не нужен: сохранять на диск надо bundle.png_bytes.
+    let bundle = chessboard_target_spec_to_bundle(chessboard_target_spec, dpi, page_spec)?;
+    Ok(load_from_memory(&bundle.png_bytes)?)
+}
+
 pub(crate) fn charuco_target_spec_to_dynamic_image(
     charuco_target_spec: &CharucoTargetSpec,
     dpi: u32,
@@ -246,5 +278,30 @@ mod tests {
         assert_eq!(&png[1..4], b"PNG", "не PNG-сигнатура");
         let has_phys = png.windows(4).any(|w| w == b"pHYs");
         assert!(has_phys, "в PNG нет pHYs — печать потеряет физический масштаб");
+    }
+
+    #[test]
+    fn chessboard_png_carries_physical_scale() {
+        let spec = ChessboardTargetSpec::new(8, 11, 1.5);
+
+        let mut page = PageSpec::default();
+        let margin_mm = 10.0;
+        page.size = PageSize::Custom {
+            width_mm: spec.square_size_mm * (spec.inner_cols as f64 + 1.0) + 2.0 * margin_mm,
+            height_mm: spec.square_size_mm * (spec.inner_rows as f64 + 1.0) + 2.0 * margin_mm,
+        };
+        page.orientation = PageOrientation::Portrait;
+        page.margin_mm = margin_mm;
+
+        let bundle =
+            chessboard_target_spec_to_bundle(&spec, 300, page).expect("рендер шахматки");
+        let png = bundle.png_bytes;
+
+        assert_eq!(&png[1..4], b"PNG", "не PNG-сигнатура");
+        let has_phys = png.windows(4).any(|w| w == b"pHYs");
+        assert!(
+            has_phys,
+            "в PNG шахматки нет pHYs — печать потеряет физический масштаб"
+        );
     }
 }

@@ -1,4 +1,4 @@
-use calib_targets::charuco::CharucoDetection;
+use calib_targets::{charuco::CharucoDetection, chessboard::ChessboardDetection};
 use image::{DynamicImage, GenericImageView, Rgba};
 use imageproc::{
     drawing::{draw_cross_mut, draw_hollow_circle_mut, draw_hollow_polygon_mut},
@@ -41,6 +41,41 @@ pub fn draw_charuco_detection(img: &DynamicImage, result: &CharucoDetection) -> 
         if let Some(corners) = marker.corners_img {
             let points: Vec<_> = corners.iter().map(|p| Point::new(p.x, p.y)).collect();
             draw_hollow_polygon_mut(&mut img, &points, Rgba([255, 0, 0, 255]));
+        }
+    }
+
+    DynamicImage::ImageRgba8(img)
+}
+
+pub fn draw_chessboard_detection(
+    img: &DynamicImage,
+    detection: &ChessboardDetection,
+) -> DynamicImage {
+    let mut img = img.to_rgba8();
+
+    for corner in &detection.corners {
+        let x = corner.position.x as i32;
+        let y = corner.position.y as i32;
+        draw_hollow_circle_mut(&mut img, (x, y), 4, Rgba([255, 0, 0, 255]));
+        draw_cross_mut(&mut img, Rgba([255, 0, 0, 255]), x, y);
+    }
+
+    // Подсветка канонической ориентации: (0, 0) — красный, (1, 0) — зелёный,
+    // (0, 1) — синий.
+    for corner in &detection.corners {
+        let x = corner.position.x as i32;
+        let y = corner.position.y as i32;
+        match (corner.grid.u, corner.grid.v) {
+            (0, 0) => {
+                draw_hollow_circle_mut(&mut img, (x, y), 12, Rgba([255, 0, 0, 255]));
+            }
+            (1, 0) => {
+                draw_hollow_circle_mut(&mut img, (x, y), 12, Rgba([0, 255, 0, 255]));
+            }
+            (0, 1) => {
+                draw_hollow_circle_mut(&mut img, (x, y), 12, Rgba([0, 0, 255, 255]));
+            }
+            _ => {}
         }
     }
 

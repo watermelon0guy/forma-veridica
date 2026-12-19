@@ -5,6 +5,7 @@ use vision_calibration::core::CameraFix;
 ///
 /// Значения по умолчанию повторяют ранее захардкоженные константы.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DetectionParams {
     /// Отступ от границы кадра: маркеры, касающиеся края ближе этого
     /// расстояния, отбрасываются (px).
@@ -45,6 +46,7 @@ impl Default for DetectionParams {
 
 /// Параметры отбора кадров в калибровочный датасет (admission criteria).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DatasetParams {
     /// Минимальное число углов ChArUco на камеру, чтобы детекция попала
     /// в датасет калибровки.
@@ -65,6 +67,7 @@ impl Default for DatasetParams {
 
 /// Параметры solver'а индивидуальной калибровки камеры.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SolverParams {
     /// Порог reproj-ошибки (px): точки с ошибкой выше отбрасываются.
     pub max_reproj_error: f64,
