@@ -3,7 +3,7 @@
 //! Здесь нет чтения видео и детекции: все функции работают с уже собранными
 //! наблюдениями (`RigView`, `CorrespondenceView`) и экспортом риг-калибровки.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use nalgebra::{
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use vision_calibration::core::{CameraModel, CorrespondenceView, Iso3, NoMeta, RigView};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
-use crate::reconstruction::{triangulate_points_multiple, undistort_points};
+use crate::reconstruction::{triangulate_points_variable, undistort_points};
 
 /// Полный сохраняемый артефакт калибровки: экспорт риг-калибровки плюс
 /// метаданные и отчёт о качестве.
@@ -392,36 +392,6 @@ pub fn board_motion_px(
     best.unwrap_or(f32::INFINITY)
 }
 
-/// Копия экспорта, урезанная до подмножества камер.
-///
-/// `cameras` и `cam_se3_rig` содержат только камеры из `cam_indices` (в порядке
-/// списка). `cam_se3_rig` остаётся в общей системе рига, поэтому
-/// триангулированные точки сразу получаются в системе рига — это нужно для
-/// Кабша в `evaluate_holdout_rig`.
-fn subset_export(
-    export: &RigExtrinsicsExport,
-    cam_indices: &[usize],
-) -> Option<RigExtrinsicsExport> {
-    if cam_indices.len() < 2 {
-        return None;
-    }
-    let mut subset = export.clone();
-    subset.cameras = cam_indices
-        .iter()
-        .filter_map(|&index| export.cameras.get(index).cloned())
-        .collect();
-    subset.cam_se3_rig = cam_indices
-        .iter()
-        .filter_map(|&index| export.cam_se3_rig.get(index).copied())
-        .collect();
-    if subset.cameras.len() != cam_indices.len()
-        || subset.cam_se3_rig.len() != cam_indices.len()
-    {
-        return None;
-    }
-    Some(subset)
-}
-
 /// Наблюдение одного угла доски одной камерой.
 struct CornerObservation {
     camera: usize,
@@ -473,9 +443,9 @@ fn collect_board_corners(view: &RigView<NoMeta>) -> Vec<BoardCornerObservations>
 
 /// Триангулирует все углы rig-вида, видимые минимум двумя камерами.
 ///
-/// Углы группируются по набору видящих их камер: для каждой группы строится
-/// `subset_export` и вызывается один `triangulate_points_multiple` по всем
-/// камерам, которые видят эти углы. Возвращает пары
+/// Все углы собираются в наблюдения «угол × камера» (невидимые камеры —
+/// `None`) и передаются одним вызовом `triangulate_points_variable` в общей
+/// системе рига. Возвращает пары
 /// `(точка доски, восстановленная 3D-точка в системе рига)` только по
 /// выжившим после гейтов триангуляции углам.
 fn triangulate_view_corners(
@@ -483,60 +453,48 @@ fn triangulate_view_corners(
     view: &RigView<NoMeta>,
 ) -> Vec<(Point3<f64>, Point3<f64>)> {
     let corners = collect_board_corners(view);
-    let mut groups: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
-    for (index, corner) in corners.iter().enumerate() {
-        if corner.observations.len() < 2 {
+    let num_cameras = export.cameras.len();
+    let mut observations: Vec<Vec<Option<Point2<f64>>>> =
+        vec![vec![None; num_cameras]; corners.len()];
+    for (cam, camera) in export.cameras.iter().enumerate() {
+        let mut corner_indices: Vec<usize> = Vec::new();
+        let mut pixels: Vec<Point2<f64>> = Vec::new();
+        for (corner_index, corner) in corners.iter().enumerate() {
+            let Some(observation) = corner
+                .observations
+                .iter()
+                .find(|observation| observation.camera == cam)
+            else {
+                continue;
+            };
+            corner_indices.push(corner_index);
+            pixels.push(observation.pixel);
+        }
+        if pixels.is_empty() {
             continue;
         }
-        let cam_indices: Vec<usize> = corner
-            .observations
-            .iter()
-            .map(|observation| observation.camera)
-            .collect();
-        groups.entry(cam_indices).or_default().push(index);
+        let undistorted = undistort_points(&pixels, camera);
+        for (&corner_index, point) in corner_indices.iter().zip(undistorted.iter()) {
+            observations[corner_index][cam] = Some(*point);
+        }
     }
 
-    let mut result: Vec<(usize, Point3<f64>, Point3<f64>)> = Vec::new();
-    for (cam_indices, corner_indices) in &groups {
-        let Some(subset) = subset_export(export, cam_indices) else {
+    let Ok((points_3d, mask)) = triangulate_points_variable(&observations, export) else {
+        return Vec::new();
+    };
+    let mut result: Vec<(Point3<f64>, Point3<f64>)> = Vec::new();
+    let mut survivor = 0usize;
+    for (corner_index, &ok) in mask.iter().enumerate() {
+        if !ok {
             continue;
-        };
-        let mut undistorted: Vec<Vec<Point2<f64>>> = Vec::with_capacity(cam_indices.len());
-        for &camera_index in cam_indices {
-            let pixels: Vec<Point2<f64>> = corner_indices
-                .iter()
-                .map(|&index| {
-                    corners[index]
-                        .observations
-                        .iter()
-                        .find(|observation| observation.camera == camera_index)
-                        .map(|observation| observation.pixel)
-                        .expect("камера есть в группе углов")
-                })
-                .collect();
-            undistorted.push(undistort_points(&pixels, &export.cameras[camera_index]));
         }
-        let Ok((points_3d, mask)) = triangulate_points_multiple(&undistorted, &subset) else {
-            continue;
+        let Some(point) = points_3d.get(survivor) else {
+            break;
         };
-        let mut survivor = 0usize;
-        for (local_index, &ok) in mask.iter().enumerate() {
-            if !ok {
-                continue;
-            }
-            let Some(point) = points_3d.get(survivor) else {
-                break;
-            };
-            survivor += 1;
-            let corner_index = corner_indices[local_index];
-            result.push((corner_index, corners[corner_index].board, point.p));
-        }
+        survivor += 1;
+        result.push((corners[corner_index].board, point.p));
     }
-    result.sort_by_key(|(corner_index, _, _)| *corner_index);
     result
-        .into_iter()
-        .map(|(_, board, rig)| (board, rig))
-        .collect()
 }
 
 /// Оценка метрологии доски по восстановленным углам (4.3).

@@ -65,30 +65,44 @@ pub fn build_projection_matrices(export: &RigExtrinsicsExport) -> Vec<Matrix3x4<
     projections
 }
 
-/// Вычисляет фундаментальную матрицу F из калибровки двух камер.
-/// F = K1^{-T} * [t]_x * R * K0^{-1}
+/// Вычисляет фундаментальную матрицу F для пары камер `cam_a` -> `cam_b`.
+/// F = K_b^{-T} * [t]_x * R * K_a^{-1}, где `(R, t)` — преобразование
+/// T_{b<-a} = T_{Cb_R} * T_{Ca_R}^{-1}.
+pub fn compute_fundamental_matrix_pair(
+    export: &RigExtrinsicsExport,
+    cam_a: usize,
+    cam_b: usize,
+) -> Matrix3<f64> {
+    assert!(
+        cam_a < export.cameras.len() && cam_b < export.cameras.len(),
+        "Индекс камеры вне диапазона калибровки"
+    );
+    let k_a = export.cameras[cam_a].intrinsics.k_matrix();
+    let k_b = export.cameras[cam_b].intrinsics.k_matrix();
+
+    // cam_se3_rig[i] = T_Ci_R (rig -> camera_i)
+    // T_Cb_Ca = T_Cb_R * T_R_Ca = cam_se3_rig[cam_b] * cam_se3_rig[cam_a]^{-1}
+    let t_cb_ca = &export.cam_se3_rig[cam_b] * export.cam_se3_rig[cam_a].inverse();
+
+    let r = t_cb_ca.rotation.to_rotation_matrix().into_inner();
+    let t = t_cb_ca.translation.vector;
+
+    // Матрица векторного произведения [t]_x
+    let t_x = Matrix3::new(0.0, -t.z, t.y, t.z, 0.0, -t.x, -t.y, t.x, 0.0);
+
+    let k_a_inv = k_a.try_inverse().expect("K_a не обратима");
+    let k_b_inv_t = k_b.try_inverse().expect("K_b не обратима").transpose();
+
+    k_b_inv_t * t_x * r * k_a_inv
+}
+
+/// Вычисляет фундаментальную матрицу F из калибровки двух камер (камеры 0 и 1).
 pub fn compute_fundamental_matrix(export: &RigExtrinsicsExport) -> Matrix3<f64> {
     assert!(
         export.cameras.len() == 2,
         "Фундаментальная матрица определена только для 2 камер"
     );
-    let k0 = export.cameras[0].intrinsics.k_matrix();
-    let k1 = export.cameras[1].intrinsics.k_matrix();
-
-    // cam_se3_rig[i] = T_Ci_R (rig -> camera_i)
-    // T_C1_C0 = T_C1_R * T_R_C0 = cam_se3_rig[1] * cam_se3_rig[0]^{-1}
-    let t_c1_c0 = &export.cam_se3_rig[1] * export.cam_se3_rig[0].inverse();
-
-    let r = t_c1_c0.rotation.to_rotation_matrix().into_inner();
-    let t = t_c1_c0.translation.vector;
-
-    // Матрица векторного произведения [t]_x
-    let t_x = Matrix3::new(0.0, -t.z, t.y, t.z, 0.0, -t.x, -t.y, t.x, 0.0);
-
-    let k0_inv = k0.try_inverse().expect("K0 не обратима");
-    let k1_inv_t = k1.try_inverse().expect("K1 не обратима").transpose();
-
-    k1_inv_t * t_x * r * k0_inv
+    compute_fundamental_matrix_pair(export, 0, 1)
 }
 
 /// Расстояние от точки p1 до эпиполярной линии, соответствующей точке p0.
@@ -190,6 +204,77 @@ pub fn filter_matches_by_epipolar_with_residuals(
     (filtered, good_indices, residuals)
 }
 
+/// Эпиполярная фильтрация треков произвольной длины `N`: точка остаётся,
+/// если максимальная ошибка Sampson по ВСЕМ видимым парам камер ниже порога.
+/// `observations[point_idx][cam_idx]` — наблюдение точки в камере или `None`.
+/// Точка с менее чем двумя видимыми камерами получает остаток `+∞`.
+pub fn filter_tracks_by_epipolar(
+    observations: &[Vec<Option<Point2<f64>>>],
+    export: &RigExtrinsicsExport,
+    threshold_px: f64,
+) -> (Vec<Vec<Option<Point2<f64>>>>, Vec<usize>, Vec<f64>) {
+    let num_cameras = export.cameras.len();
+    let mut f_pairs: Vec<Vec<Option<Matrix3<f64>>>> =
+        vec![vec![None; num_cameras]; num_cameras];
+    for a in 0..num_cameras {
+        for b in (a + 1)..num_cameras {
+            f_pairs[a][b] = Some(compute_fundamental_matrix_pair(export, a, b));
+        }
+    }
+
+    let mut keep: Vec<usize> = Vec::new();
+    let mut residuals: Vec<f64> = Vec::with_capacity(observations.len());
+    for (point_idx, obs) in observations.iter().enumerate() {
+        let visible: Vec<usize> = (0..num_cameras)
+            .filter(|&cam| obs.get(cam).and_then(|p| *p).is_some())
+            .collect();
+        let max_sampson = if visible.len() < 2 {
+            f64::INFINITY
+        } else {
+            let mut max = 0.0f64;
+            'pairs: for i in 0..visible.len() {
+                for j in (i + 1)..visible.len() {
+                    let a = visible[i];
+                    let b = visible[j];
+                    let pa = obs[a].expect("видимая камера имеет наблюдение");
+                    let pb = obs[b].expect("видимая камера имеет наблюдение");
+                    let Some(f) = &f_pairs[a][b] else {
+                        max = f64::INFINITY;
+                        break 'pairs;
+                    };
+                    let distance = sampson_distance(f, &pa, &pb);
+                    if !distance.is_finite() {
+                        max = f64::INFINITY;
+                        break 'pairs;
+                    }
+                    if distance > max {
+                        max = distance;
+                    }
+                }
+            }
+            max
+        };
+        residuals.push(max_sampson);
+        if max_sampson < threshold_px {
+            keep.push(point_idx);
+        }
+    }
+
+    trace!(
+        "Эпиполярная фильтрация N={}: {} из {} треков прошли порог {:.1} px",
+        num_cameras,
+        keep.len(),
+        observations.len(),
+        threshold_px
+    );
+
+    let filtered = keep
+        .iter()
+        .map(|&point_idx| observations[point_idx].clone())
+        .collect();
+    (filtered, keep, residuals)
+}
+
 /// Убирает дисторсию: пиксельные координаты → неискажённые пиксельные.
 /// Обратный ход: K⁻¹ → undistort → K (без дисторсии).
 pub fn undistort_points(
@@ -214,27 +299,8 @@ pub fn undistort_points(
         .collect()
 }
 
-pub fn triangulate_points_multiple(
-    points_2d: &[Vec<Point2<f64>>],
-    camera_params: &RigExtrinsicsExport,
-) -> Result<(Vec<PointContainer>, Vec<bool>), Box<dyn std::error::Error>> {
-    if points_2d.len() < 2 || camera_params.cameras.len() < 2 {
-        return Err("Требуется минимум 2 камеры для триангуляции".into());
-    }
-    if points_2d.len() != camera_params.cameras.len() {
-        return Err("Количество списков точек должно совпадать с количеством камер".into());
-    }
-    crate::calibration::validate_pinhole_export(camera_params)?;
-
-    let num_points = points_2d[0].len();
-    if !points_2d.iter().all(|pts| pts.len() == num_points) {
-        return Err("Списки 2D-точек разных камер имеют разную длину".into());
-    }
-    trace!("Количество точек для триангуляции: {}", num_points);
-
-    let projections = build_projection_matrices(camera_params);
-
-    // Диагностика: логируем параметры камер
+/// Диагностика: логируем параметры камер один раз перед триангуляцией.
+fn trace_camera_setup(camera_params: &RigExtrinsicsExport) {
     for (i, cam) in camera_params.cameras.iter().enumerate() {
         let k = cam.intrinsics.k_matrix();
         let iso = camera_params.cam_se3_rig[i];
@@ -279,6 +345,247 @@ pub fn triangulate_points_multiple(
             iso.rotation.to_rotation_matrix()[(2, 2)],
         );
     }
+}
+
+/// Общее ядро триангуляции: точки заданы как наблюдения «точка × камера»,
+/// точка может быть видна только подмножеством камер.
+fn triangulate_points_variable_kernel(
+    observations: &[Vec<Option<Point2<f64>>>],
+    projection_matrices: &[Matrix3x4<f64>],
+    camera_params: &RigExtrinsicsExport,
+    centers: &[Vector3<f64>],
+    min_parallax_angle_deg: f64,
+) -> (Vec<PointContainer>, Vec<bool>) {
+    let num_points = observations.len();
+    let mut points_3d = Vec::with_capacity(num_points);
+    let mut binary_masks: Vec<bool> = vec![false; num_points];
+    let mut cheirality_rejected = 0usize;
+    let mut parallax_rejected = 0usize;
+    let mut too_few_cameras = 0usize;
+
+    let inv_intrinsics: Vec<(f64, f64, f64, f64)> = camera_params
+        .cameras
+        .iter()
+        .map(|cam| {
+            let intr = &cam.intrinsics;
+            (
+                if intr.fx.abs() > 1e-12 {
+                    1.0 / intr.fx
+                } else {
+                    1.0
+                },
+                if intr.fy.abs() > 1e-12 {
+                    1.0 / intr.fy
+                } else {
+                    1.0
+                },
+                intr.cx,
+                intr.cy,
+            )
+        })
+        .collect();
+    let focal_lengths: Vec<f64> = camera_params
+        .cameras
+        .iter()
+        .map(|cam| 0.5 * (cam.intrinsics.fx.abs() + cam.intrinsics.fy.abs()))
+        .collect();
+
+    for pt_i in 0..num_points {
+        let active_cams: Vec<usize> = observations[pt_i]
+            .iter()
+            .enumerate()
+            .filter_map(|(cam_i, obs)| obs.map(|_| cam_i))
+            .collect();
+        if active_cams.len() < 2 {
+            too_few_cameras += 1;
+            continue;
+        }
+        let active_count = active_cams.len();
+        let active_centers: Vec<Vector3<f64>> =
+            active_cams.iter().map(|&cam_i| centers[cam_i]).collect();
+
+        // Нормализация мировых координат для обусловленности DLT по активным
+        // камерам: X = origin + scale * X_s.
+        let mut origin = Vector3::zeros();
+        for center in &active_centers {
+            origin += center;
+        }
+        origin /= active_count as f64;
+        let scale = active_centers
+            .iter()
+            .map(|center| (center - origin).norm())
+            .fold(0.0f64, f64::max)
+            .max(1.0);
+
+        let active_projections: Vec<Matrix3x4<f64>> = active_cams
+            .iter()
+            .map(|&cam_i| projection_matrices[cam_i])
+            .collect();
+        let scaled_extrinsics: Vec<Matrix3x4<f64>> = active_cams
+            .iter()
+            .map(|&cam_i| {
+                let iso = &camera_params.cam_se3_rig[cam_i];
+                let r = iso.rotation.to_rotation_matrix();
+                let t_scaled = (r * origin + iso.translation.vector) / scale;
+                let mut rt = Matrix3x4::zeros();
+                rt.fixed_view_mut::<3, 3>(0, 0).copy_from(r.matrix());
+                rt.fixed_view_mut::<3, 1>(0, 3).copy_from(&t_scaled);
+                rt
+            })
+            .collect();
+        let obs_buf: Vec<Point2<f64>> = active_cams
+            .iter()
+            .map(|&cam_i| {
+                observations[pt_i][cam_i].expect("активная камера имеет наблюдение")
+            })
+            .collect();
+
+        // Строим нормализованную матрицу A (2N × 4) для DLT
+        let mut a = DMatrix::zeros(2 * active_count, 4);
+        for (local_i, &cam_i) in active_cams.iter().enumerate() {
+            let pt = obs_buf[local_i];
+            let (inv_fx, inv_fy, cx, cy) = inv_intrinsics[cam_i];
+            let xn = (pt.x - cx) * inv_fx;
+            let yn = (pt.y - cy) * inv_fy;
+            let rt = &scaled_extrinsics[local_i];
+
+            // Строки: rt.row(0) - x_n * rt.row(2), rt.row(1) - y_n * rt.row(2)
+            for j in 0..4 {
+                a[(2 * local_i, j)] = rt[(0, j)] - xn * rt[(2, j)];
+                a[(2 * local_i + 1, j)] = rt[(1, j)] - yn * rt[(2, j)];
+            }
+        }
+
+        // SVD: A = U·Σ·V^T. Последняя строка V^T -> искомая точка в нормализованной СК
+        let svd = SVD::new(a, true, true);
+        let v_t = svd.v_t.unwrap();
+        let x_homog = v_t.row(3); // строка с минимальным сингулярным числом
+
+        let w = x_homog[3];
+        if w.abs() < 1e-12 {
+            trace!("Точка {} на бесконечности (w ≈ 0), пропускаем", pt_i);
+            continue;
+        }
+
+        let x_init = origin
+            + Vector3::new(x_homog[0] / w, x_homog[1] / w, x_homog[2] / w) * scale;
+
+        // Проверяем cheirality до уточнения, чтобы не уводить точки за камерой
+        let init_behind = active_projections.iter().any(|p| {
+            let proj_w = p[(2, 0)] * x_init.x
+                + p[(2, 1)] * x_init.y
+                + p[(2, 2)] * x_init.z
+                + p[(2, 3)];
+            !proj_w.is_finite() || proj_w <= 0.0
+        });
+        if init_behind {
+            cheirality_rejected += 1;
+            trace!("Точка {pt_i} за камерой (cheirality), пропускаем");
+            continue;
+        }
+
+        let x_ref = refine_triangulated_point(
+            x_init,
+            &active_projections,
+            &obs_buf,
+            scale,
+        );
+        let (x, y, z) = (x_ref.x, x_ref.y, x_ref.z);
+
+        // Reprojection error + cheirality + 3D covariance uncertainty (13.3)
+        let mut total_error_sq = 0.0f64;
+        let mut behind = false;
+        for (local_i, p) in active_projections.iter().enumerate() {
+            let orig = obs_buf[local_i];
+
+            // P * [x, y, z, 1]^T -> (proj_x, proj_y, proj_w)
+            let proj_x = p[(0, 0)] * x + p[(0, 1)] * y + p[(0, 2)] * z + p[(0, 3)];
+            let proj_y = p[(1, 0)] * x + p[(1, 1)] * y + p[(1, 2)] * z + p[(1, 3)];
+            // proj_w — глубина точки в системе камеры (третья строка K всегда (0,0,1))
+            let proj_w = p[(2, 0)] * x + p[(2, 1)] * y + p[(2, 2)] * z + p[(2, 3)];
+
+            // Cheirality: пиксель не различает точки перед/за камерой (знак
+            // сокращается при делении), поэтому после триангуляции проверяем явно (13.1)
+            if proj_w <= 0.0 {
+                behind = true;
+                break;
+            }
+
+            let du = proj_x / proj_w - orig.x;
+            let dv = proj_y / proj_w - orig.y;
+            total_error_sq += du * du + dv * dv;
+        }
+
+        if behind {
+            cheirality_rejected += 1;
+            trace!("Точка {pt_i} за камерой (cheirality), пропускаем");
+            continue;
+        }
+
+        if !has_min_parallax(
+            &Point3::new(x, y, z),
+            &active_centers,
+            min_parallax_angle_deg,
+        ) {
+            parallax_rejected += 1;
+            trace!("Точка {pt_i}: угол триангуляции < {min_parallax_angle_deg}°, пропускаем");
+            continue;
+        }
+
+        let rms_error = (total_error_sq / (2 * active_count) as f64).sqrt();
+        let active_focal_lengths: Vec<f64> = active_cams
+            .iter()
+            .map(|&cam_i| focal_lengths[cam_i])
+            .collect();
+        let (sigma_3d_mm, confidence) = position_uncertainty_and_confidence(
+            &x_ref,
+            &active_projections,
+            &active_focal_lengths,
+            rms_error,
+        );
+
+        // Логируем первые 5 точек для диагностики
+        if pt_i < 5 {
+            trace!(
+                "Точка {pt_i}: 3D=({x:.2},{y:.2},{z:.2}) rms={rms_error:.2}px sigma_3d={sigma_3d_mm:?}mm conf={confidence:.2}"
+            );
+        }
+
+        points_3d.push(
+            PointContainer::new(Point3::new(x, y, z), confidence).with_uncertainty(sigma_3d_mm),
+        );
+        binary_masks[pt_i] = true;
+    }
+
+    trace!(
+        "Гейты триангуляции: cheirality {cheirality_rejected}, parallax {parallax_rejected}, \
+         менее 2 камер {too_few_cameras}, из {num_points} точек"
+    );
+
+    (points_3d, binary_masks)
+}
+
+/// Триангулирует точки с переменным набором видящих камер.
+///
+/// `observations[point_idx][cam_idx]` — наблюдение точки в камере или `None`.
+/// Точка с менее чем двумя видимыми камерами получает `mask[point_idx] = false`.
+/// DLT/LM/cheirality/параллакс/неопределённость считаются только по активным камерам.
+pub fn triangulate_points_variable(
+    observations: &[Vec<Option<Point2<f64>>>],
+    camera_params: &RigExtrinsicsExport,
+) -> Result<(Vec<PointContainer>, Vec<bool>), Box<dyn std::error::Error>> {
+    crate::calibration::validate_pinhole_export(camera_params)?;
+    if camera_params.cameras.len() < 2 {
+        return Err("Требуется минимум 2 камеры для триангуляции".into());
+    }
+    let num_cameras = camera_params.cameras.len();
+    if observations.iter().any(|obs| obs.len() != num_cameras) {
+        return Err("Размерность наблюдений должна совпадать с числом камер".into());
+    }
+    trace!("Количество точек для триангуляции: {}", observations.len());
+
+    let projections = build_projection_matrices(camera_params);
+    trace_camera_setup(camera_params);
 
     // Центры камер в системе рига: C_i = (T_C_R)^{-1} · origin
     let centers: Vec<Vector3<f64>> = camera_params
@@ -287,8 +594,8 @@ pub fn triangulate_points_multiple(
         .map(|iso| iso.inverse().translation.vector)
         .collect();
 
-    let (points_3d, binary_mask) = triangulate_points(
-        points_2d,
+    let (points_3d, binary_mask) = triangulate_points_variable_kernel(
+        observations,
         &projections,
         camera_params,
         &centers,
@@ -304,6 +611,32 @@ pub fn triangulate_points_multiple(
     );
 
     Ok((points_3d, binary_mask))
+}
+
+pub fn triangulate_points_multiple(
+    points_2d: &[Vec<Point2<f64>>],
+    camera_params: &RigExtrinsicsExport,
+) -> Result<(Vec<PointContainer>, Vec<bool>), Box<dyn std::error::Error>> {
+    if points_2d.len() < 2 || camera_params.cameras.len() < 2 {
+        return Err("Требуется минимум 2 камеры для триангуляции".into());
+    }
+    if points_2d.len() != camera_params.cameras.len() {
+        return Err("Количество списков точек должно совпадать с количеством камер".into());
+    }
+    crate::calibration::validate_pinhole_export(camera_params)?;
+
+    let num_points = points_2d[0].len();
+    if !points_2d.iter().all(|pts| pts.len() == num_points) {
+        return Err("Списки 2D-точек разных камер имеют разную длину".into());
+    }
+    let observations: Vec<Vec<Option<Point2<f64>>>> = (0..num_points)
+        .map(|pt_i| {
+            (0..points_2d.len())
+                .map(|cam_i| Some(points_2d[cam_i][pt_i]))
+                .collect()
+        })
+        .collect();
+    triangulate_points_variable(&observations, camera_params)
 }
 
 /// Нижний пол шума 2D-измерения в пикселях для оценки 3D-ковариации (13.3):
@@ -384,27 +717,32 @@ fn position_uncertainty_and_confidence(
 // угол >= ~8.6°, порог отсекает только пересечения ложных матчей
 const MIN_PARALLAX_ANGLE_DEG: f64 = 2.0;
 
-/// Проверяет, что угол между лучами «камера → точка» не меньше порога.
-/// Лучи почти параллельны => ошибка глубины ~ 1/sin(θ) => глубина — лотерея.
-/// Точка в центре камеры (луч нулевой длины) — тоже отбраковка.
+/// Проверяет, что максимальный угол между лучами «камера → точка» среди всех
+/// пар камер не меньше порога. Лучи почти параллельны => ошибка глубины
+/// ~ 1/sin(θ) => глубина — лотерея. Точка в центре любой камеры (луч нулевой
+/// длины) — тоже отбраковка.
 fn has_min_parallax(point: &Point3<f64>, centers: &[Vector3<f64>], min_angle_deg: f64) -> bool {
     let cos_min = min_angle_deg.to_radians().cos();
-    let v_ref = point.coords - centers[0];
-    let d_ref = v_ref.norm();
-    if d_ref <= 1e-9 {
-        return false;
-    }
-    for center in &centers[1..] {
+    let mut rays: Vec<Vector3<f64>> = Vec::with_capacity(centers.len());
+    let mut lengths: Vec<f64> = Vec::with_capacity(centers.len());
+    for center in centers {
         let v = point.coords - center;
         let d = v.norm();
         if d <= 1e-9 {
             return false;
         }
-        if v_ref.dot(&v) / (d_ref * d) > cos_min {
-            return false;
+        rays.push(v);
+        lengths.push(d);
+    }
+    for i in 0..rays.len() {
+        for j in (i + 1)..rays.len() {
+            let cos = rays[i].dot(&rays[j]) / (lengths[i] * lengths[j]);
+            if cos <= cos_min {
+                return true;
+            }
         }
     }
-    true
+    false
 }
 
 /// Суммарная квадратичная ошибка репроекции в пикселях (и проверка cheirality).
@@ -514,195 +852,6 @@ fn refine_triangulated_point(
     }
 
     x
-}
-
-/// Нормализованный DLT + нелинейное уточнение (13.4).
-///
-/// Для DLT пиксели переводятся в нормализованные координаты лучей `K⁻¹ [u, v, 1]`,
-/// а мировая система центрируется по центрам камер и масштабируется по базе —
-/// все столбцы матрицы A имеют порядок O(1) независимо от фокусного и единиц сцены.
-/// После DLT точка уточняется методом Левенберга–Марквардта по точной пиксельной
-/// ошибке репроекции.
-fn triangulate_points(
-    points_2d: &[Vec<Point2<f64>>],
-    projection_matrices: &[Matrix3x4<f64>],
-    camera_params: &RigExtrinsicsExport,
-    centers: &[Vector3<f64>],
-    min_parallax_angle_deg: f64,
-) -> (Vec<PointContainer>, Vec<bool>) {
-    let num_points = points_2d[0].len();
-    let num_cameras = projection_matrices.len();
-    let mut points_3d = Vec::with_capacity(num_points);
-    let mut binary_masks: Vec<bool> = vec![false; num_points];
-    let mut cheirality_rejected = 0usize;
-    let mut parallax_rejected = 0usize;
-
-    // Нормализация мировых координат для обусловленности DLT:
-    // X = origin + scale * X_s => R·X + t = scale · (R·X_s + (R·origin + t) / scale)
-    let mut origin = Vector3::zeros();
-    for c in centers {
-        origin += c;
-    }
-    origin /= num_cameras as f64;
-    let scale = centers
-        .iter()
-        .map(|c| (c - origin).norm())
-        .fold(0.0f64, f64::max)
-        .max(1.0);
-
-    let scaled_extrinsics: Vec<Matrix3x4<f64>> = camera_params
-        .cam_se3_rig
-        .iter()
-        .map(|iso| {
-            let r = iso.rotation.to_rotation_matrix();
-            let t_scaled = (r * origin + iso.translation.vector) / scale;
-            let mut rt = Matrix3x4::zeros();
-            rt.fixed_view_mut::<3, 3>(0, 0).copy_from(r.matrix());
-            rt.fixed_view_mut::<3, 1>(0, 3).copy_from(&t_scaled);
-            rt
-        })
-        .collect();
-    let inv_intrinsics: Vec<(f64, f64, f64, f64)> = camera_params
-        .cameras
-        .iter()
-        .map(|cam| {
-            let intr = &cam.intrinsics;
-            (
-                if intr.fx.abs() > 1e-12 {
-                    1.0 / intr.fx
-                } else {
-                    1.0
-                },
-                if intr.fy.abs() > 1e-12 {
-                    1.0 / intr.fy
-                } else {
-                    1.0
-                },
-                intr.cx,
-                intr.cy,
-            )
-        })
-        .collect();
-    let focal_lengths: Vec<f64> = camera_params
-        .cameras
-        .iter()
-        .map(|cam| 0.5 * (cam.intrinsics.fx.abs() + cam.intrinsics.fy.abs()))
-        .collect();
-    let mut obs_buf: Vec<Point2<f64>> = vec![Point2::origin(); num_cameras];
-
-    for pt_i in 0..num_points {
-        // Строим нормализованную матрицу A (2N × 4) для DLT
-        let mut a = DMatrix::zeros(2 * num_cameras, 4);
-
-        for cam_i in 0..num_cameras {
-            let pt = points_2d[cam_i][pt_i];
-            obs_buf[cam_i] = pt;
-            let (inv_fx, inv_fy, cx, cy) = inv_intrinsics[cam_i];
-            let xn = (pt.x - cx) * inv_fx;
-            let yn = (pt.y - cy) * inv_fy;
-            let rt = &scaled_extrinsics[cam_i];
-
-            // Строки: rt.row(0) - x_n * rt.row(2), rt.row(1) - y_n * rt.row(2)
-            for j in 0..4 {
-                a[(2 * cam_i, j)] = rt[(0, j)] - xn * rt[(2, j)];
-                a[(2 * cam_i + 1, j)] = rt[(1, j)] - yn * rt[(2, j)];
-            }
-        }
-
-        // SVD: A = U·Σ·V^T. Последняя строка V^T -> искомая точка в нормализованной СК
-        let svd = SVD::new(a, true, true);
-        let v_t = svd.v_t.unwrap();
-        let x_homog = v_t.row(3); // строка с минимальным сингулярным числом
-
-        let w = x_homog[3];
-        if w.abs() < 1e-12 {
-            trace!("Точка {} на бесконечности (w ≈ 0), пропускаем", pt_i);
-            continue;
-        }
-
-        let x_init = origin
-            + Vector3::new(x_homog[0] / w, x_homog[1] / w, x_homog[2] / w) * scale;
-
-        // Проверяем cheirality до уточнения, чтобы не уводить точки за камерой
-        let init_behind = projection_matrices.iter().any(|p| {
-            let proj_w = p[(2, 0)] * x_init.x
-                + p[(2, 1)] * x_init.y
-                + p[(2, 2)] * x_init.z
-                + p[(2, 3)];
-            !proj_w.is_finite() || proj_w <= 0.0
-        });
-        if init_behind {
-            cheirality_rejected += 1;
-            trace!("Точка {pt_i} за камерой (cheirality), пропускаем");
-            continue;
-        }
-
-        let x_ref = refine_triangulated_point(x_init, projection_matrices, &obs_buf, scale);
-        let (x, y, z) = (x_ref.x, x_ref.y, x_ref.z);
-
-        // Reprojection error + 3D covariance uncertainty -> confidence (13.3)
-        let mut total_error_sq = 0.0f64;
-        let mut behind = false;
-        for cam_i in 0..num_cameras {
-            let p = &projection_matrices[cam_i];
-            let orig = obs_buf[cam_i];
-
-            // P * [x, y, z, 1]^T -> (proj_x, proj_y, proj_w)
-            let proj_x = p[(0, 0)] * x + p[(0, 1)] * y + p[(0, 2)] * z + p[(0, 3)];
-            let proj_y = p[(1, 0)] * x + p[(1, 1)] * y + p[(1, 2)] * z + p[(1, 3)];
-            // proj_w — глубина точки в системе камеры (третья строка K всегда (0,0,1))
-            let proj_w = p[(2, 0)] * x + p[(2, 1)] * y + p[(2, 2)] * z + p[(2, 3)];
-
-            // Cheirality: пиксель не различает точки перед/за камерой (знак
-            // сокращается при делении), поэтому после триангуляции проверяем явно (13.1)
-            if proj_w <= 0.0 {
-                behind = true;
-                break;
-            }
-
-            let du = proj_x / proj_w - orig.x;
-            let dv = proj_y / proj_w - orig.y;
-            total_error_sq += du * du + dv * dv;
-        }
-
-        if behind {
-            cheirality_rejected += 1;
-            trace!("Точка {pt_i} за камерой (cheirality), пропускаем");
-            continue;
-        }
-
-        if !has_min_parallax(&Point3::new(x, y, z), centers, min_parallax_angle_deg) {
-            parallax_rejected += 1;
-            trace!("Точка {pt_i}: угол триангуляции < {min_parallax_angle_deg}°, пропускаем");
-            continue;
-        }
-
-        let rms_error = (total_error_sq / (2 * num_cameras) as f64).sqrt();
-        let (sigma_3d_mm, confidence) = position_uncertainty_and_confidence(
-            &x_ref,
-            projection_matrices,
-            &focal_lengths,
-            rms_error,
-        );
-
-        // Логируем первые 5 точек для диагностики
-        if pt_i < 5 {
-            trace!(
-                "Точка {pt_i}: 3D=({x:.2},{y:.2},{z:.2}) rms={rms_error:.2}px sigma_3d={sigma_3d_mm:?}mm conf={confidence:.2}"
-            );
-        }
-
-        points_3d.push(
-            PointContainer::new(Point3::new(x, y, z), confidence).with_uncertainty(sigma_3d_mm),
-        );
-        binary_masks[pt_i] = true;
-    }
-
-    trace!(
-        "Гейты триангуляции: cheirality {cheirality_rejected}, parallax {parallax_rejected}, из {num_points} точек"
-    );
-
-    (points_3d, binary_masks)
 }
 
 /// Размерность SIFT-дескриптора (всегда 128 чисел).
@@ -835,6 +984,38 @@ pub fn add_color_to_point_cloud(
         if x < w && y < h {
             let pixel = rgb.get_pixel(x, y);
             point.color = Some((pixel[0], pixel[1], pixel[2]));
+        }
+    }
+}
+
+/// Копирует цвет в облако точек из первой видимой камеры каждой точки.
+/// `points_2d[point_idx][cam_idx]` — искажённые пиксели (как их видит камера);
+/// границы кадра берутся из соответствующего изображения.
+pub fn add_color_to_point_cloud_multiview(
+    cloud: &mut PointCloud,
+    points_2d: &[Vec<Option<Point2<f64>>>],
+    images: &[image::DynamicImage],
+) {
+    let rgb_images: Vec<image::RgbImage> = images.iter().map(|img| img.to_rgb8()).collect();
+    let num_cameras = images.len().min(rgb_images.len());
+
+    for (point, observations) in cloud.points.iter_mut().zip(points_2d.iter()) {
+        for cam in 0..num_cameras {
+            let Some(p2d) = observations.get(cam).and_then(|p| *p) else {
+                continue;
+            };
+            if !p2d.x.is_finite() || !p2d.y.is_finite() || p2d.x < 0.0 || p2d.y < 0.0 {
+                continue;
+            }
+            let rgb = &rgb_images[cam];
+            let (w, h) = rgb.dimensions();
+            let x = p2d.x.floor() as u32;
+            let y = p2d.y.floor() as u32;
+            if x < w && y < h {
+                let pixel = rgb.get_pixel(x, y);
+                point.color = Some((pixel[0], pixel[1], pixel[2]));
+                break;
+            }
         }
     }
 }
@@ -1568,217 +1749,448 @@ fn dedup_matches_by_position(
     kept
 }
 
+/// Извлечённые признаки всех камер: детекция, RootSIFT и снятие дисторсии.
+struct ExtractedFeatures {
+    keypoints: Vec<Vec<KeyPoint>>,
+    /// Неискажённые пиксели keypoints, в том же порядке.
+    undistorted: Vec<Vec<Point2<f64>>>,
+    descriptors: Vec<Vec<Vec<f32>>>,
+}
+
+/// Детекция SIFT и снятие дисторсии по всем камерам.
+fn extract_features(
+    images: &[image::DynamicImage],
+    export: &RigExtrinsicsExport,
+) -> ExtractedFeatures {
+    let num_cameras = images.len();
+    let mut keypoints: Vec<Vec<KeyPoint>> = Vec::with_capacity(num_cameras);
+    let mut descriptors: Vec<Vec<Vec<f32>>> = Vec::with_capacity(num_cameras);
+    for (i, img) in images.iter().enumerate() {
+        let (kp, desc) = detect_sift_features(img);
+        debug!("Камера {i}: {} keypoints", kp.len());
+        keypoints.push(kp);
+        descriptors.push(desc);
+    }
+    let undistorted: Vec<Vec<Point2<f64>>> = keypoints
+        .iter()
+        .enumerate()
+        .map(|(cam_i, kps)| {
+            let Some(camera) = export.cameras.get(cam_i) else {
+                return Vec::new();
+            };
+            let pixels: Vec<Point2<f64>> = kps
+                .iter()
+                .map(|kp| Point2::new(kp.x as f64, kp.y as f64))
+                .collect();
+            undistort_points(&pixels, camera)
+        })
+        .collect();
+    ExtractedFeatures {
+        keypoints,
+        undistorted,
+        descriptors,
+    }
+}
+
+/// Матч между парой камер `cam_a` и `cam_b` (индексы keypoints в каждой).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PairwiseMatch {
+    pub cam_a: usize,
+    pub cam_b: usize,
+    pub kp_a: usize,
+    pub kp_b: usize,
+    pub distance: f32,
+}
+
+/// Воронка матчинга одной пары камер: сначала геометрия, потом дескрипторы.
+/// Возвращает `FeatureMatch`, где `ref_idx` — keypoint `cam_a`, `cam_idx` — keypoint `cam_b`.
+fn match_pair(
+    images: &[image::DynamicImage],
+    export: &RigExtrinsicsExport,
+    options: &MatchOptions,
+    features: &ExtractedFeatures,
+    cam_a: usize,
+    cam_b: usize,
+) -> Vec<FeatureMatch> {
+    let f = compute_fundamental_matrix_pair(export, cam_a, cam_b);
+    // Коридор глубин задан по оси камеры 0 (`depth_min_mm..depth_max_mm`),
+    // поэтому применяем его при предфильтрации только для пар с камерой 0;
+    // для пар (cam_a > 0, cam_b) глубина в системе рига фильтруется сразу
+    // после триангуляции (`filter_point_cloud_by_depth`).
+    let depth_check = if cam_a == 0 && options.depth_enabled() {
+        DepthCheck::new(export, cam_a, cam_b)
+    } else {
+        None
+    };
+    let width_a = images[cam_a].width() as f64;
+    let height_a = images[cam_a].height() as f64;
+    let width_b = images[cam_b].width() as f64;
+    let height_b = images[cam_b].height() as f64;
+    let ratio_threshold = options.ratio;
+    let band = options.band_px;
+    let wide_band = band * 3.0;
+    let perp_bound = wide_band * std::f64::consts::SQRT_2;
+    let search_radius_px = (perp_bound * perp_bound + (0.5 * GRID_STEP).powi(2)).sqrt();
+
+    let kps_a = &features.undistorted[cam_a];
+    let kps_b = &features.undistorted[cam_b];
+    let desc_a = &features.descriptors[cam_a];
+    let desc_b = &features.descriptors[cam_b];
+    let grid_a = PointGrid::new(kps_a, width_a, height_a, GRID_CELL);
+    let mut marks = vec![0u32; kps_a.len()];
+    let mut generation = 0u32;
+    let mut forward_matches: Vec<FeatureMatch> = Vec::new();
+
+    let view = PairMatchView {
+        f: &f,
+        kps: [kps_a.as_slice(), kps_b.as_slice()],
+        descriptors: [desc_a.as_slice(), desc_b.as_slice()],
+        depth_check: depth_check.as_ref(),
+        band,
+        wide_band,
+        search_radius_px,
+        depth_min_mm: options.depth_min_mm,
+        depth_max_mm: options.depth_max_mm,
+        ratio: ratio_threshold,
+    };
+
+    for (cam_idx, desc) in desc_b.iter().enumerate() {
+        generation += 1;
+        let p_b = kps_b[cam_idx];
+        // Эпиполярная линия в камере a: F^T·x_b.
+        let l = f.transpose() * Vector3::new(p_b.x, p_b.y, 1.0);
+        let Some(mut segment) = epipolar_line_segment(&l, width_a, height_a) else {
+            continue;
+        };
+        let endpoints = depth_check.as_ref().and_then(|check| {
+            check.depth_endpoints(&p_b, options.depth_min_mm, options.depth_max_mm)
+        });
+        segment.trim_to_depth_endpoints(endpoints);
+        if segment.s_lo > segment.s_hi {
+            continue;
+        }
+
+        let walk = walk_epipolar_line(
+            &segment,
+            &grid_a,
+            &mut marks,
+            generation,
+            search_radius_px,
+            |idx| {
+                let q_a = kps_a[idx];
+                let sampson = sampson_distance(&f, &q_a, &p_b);
+                if sampson > wide_band {
+                    return None;
+                }
+                if let Some(check) = &depth_check {
+                    let Some(depth) = check.depth(&q_a, &p_b) else {
+                        return None;
+                    };
+                    let too_near = options.depth_min_mm > 0.0 && depth < options.depth_min_mm;
+                    let too_far = options.depth_max_mm > 0.0 && depth > options.depth_max_mm;
+                    if too_near || too_far {
+                        return None;
+                    }
+                }
+                let cost = descriptor_sq_distance(desc, &desc_a[idx]);
+                Some((cost, sampson <= band))
+            },
+        );
+        if let Some((ref_idx, distance, true)) = walk.best
+            && distance < ratio_threshold * walk.second
+        {
+            forward_matches.push(FeatureMatch {
+                ref_idx,
+                cam_idx,
+                distance,
+            });
+        }
+    }
+
+    // Взаимная (2-way) проверка: прямой проход мог принять одностороннюю пару.
+    let mutual = mutual_pass(&view, forward_matches, width_b, height_b);
+    let mut cam_matches = mutual.matches;
+    cam_matches.sort_by(|a, b| {
+        a.ref_idx.cmp(&b.ref_idx).then(
+            a.distance
+                .partial_cmp(&b.distance)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
+    });
+    cam_matches.dedup_by(|later, earlier| later.ref_idx == earlier.ref_idx);
+    let cam_matches = dedup_matches_by_position(
+        cam_matches,
+        &features.keypoints[cam_a],
+        &features.keypoints[cam_b],
+        SEED_DEDUP_RADIUS_PX,
+    );
+    debug!(
+        "Пара {cam_a} → {cam_b}: {} пар (keypoints {} × {})",
+        cam_matches.len(),
+        features.keypoints[cam_a].len(),
+        features.keypoints[cam_b].len()
+    );
+    cam_matches
+}
+
+/// Поиск корня в системе непересекающихся множеств с сжатием путей.
+fn dsu_find(parent: &mut [usize], mut node: usize) -> usize {
+    while parent[node] != node {
+        parent[node] = parent[parent[node]];
+        node = parent[node];
+    }
+    node
+}
+
+/// Склеивает попарные матчи в мульти-видовые кластеры через DSU.
+///
+/// Рёбра обрабатываются в порядке возрастания `distance`. Объединение
+/// запрещено, если (а) в объединённом кластере оказалось бы две точки одной
+/// камеры, или (б) хотя бы одна перекрёстная пара точек не проходит
+/// `sampson_distance(F_{c1,c2}, u1, u2) < epipolar_threshold_px`.
+/// Возвращает кластеры с `>= 2` камерами: `[cluster][cam] = Some(kp_idx)`.
+pub fn cluster_pairwise_matches(
+    matches: &[PairwiseMatch],
+    undistorted_kps: &[Vec<Point2<f64>>],
+    export: &RigExtrinsicsExport,
+    epipolar_threshold_px: f64,
+) -> Vec<Vec<Option<usize>>> {
+    let num_cameras = export.cameras.len().max(undistorted_kps.len());
+    let mut f_pairs: Vec<Vec<Option<Matrix3<f64>>>> =
+        vec![vec![None; export.cameras.len()]; export.cameras.len()];
+    for a in 0..export.cameras.len() {
+        for b in (a + 1)..export.cameras.len() {
+            f_pairs[a][b] = Some(compute_fundamental_matrix_pair(export, a, b));
+        }
+    }
+
+    let mut sorted_matches: Vec<PairwiseMatch> = matches
+        .iter()
+        .copied()
+        .filter(|m| {
+            m.cam_a != m.cam_b
+                && m.cam_a < export.cameras.len()
+                && m.cam_b < export.cameras.len()
+        })
+        .filter(|m| {
+            undistorted_kps
+                .get(m.cam_a)
+                .is_some_and(|kps| m.kp_a < kps.len())
+                && undistorted_kps
+                    .get(m.cam_b)
+                    .is_some_and(|kps| m.kp_b < kps.len())
+        })
+        .collect();
+    sorted_matches.sort_by(|a, b| {
+        a.distance
+            .total_cmp(&b.distance)
+            .then(a.cam_a.cmp(&b.cam_a))
+            .then(a.cam_b.cmp(&b.cam_b))
+            .then(a.kp_a.cmp(&b.kp_a))
+            .then(a.kp_b.cmp(&b.kp_b))
+    });
+
+    let mut node_ids: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut nodes: Vec<(usize, usize)> = Vec::new();
+    for m in &sorted_matches {
+        for key in [(m.cam_a, m.kp_a), (m.cam_b, m.kp_b)] {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                node_ids.entry(key)
+            {
+                let id = nodes.len();
+                entry.insert(id);
+                nodes.push(key);
+            }
+        }
+    }
+
+    let mut parent: Vec<usize> = (0..nodes.len()).collect();
+    let mut members: Vec<Vec<usize>> = (0..nodes.len()).map(|i| vec![i]).collect();
+
+    for m in &sorted_matches {
+        let node_a = node_ids[&(m.cam_a, m.kp_a)];
+        let node_b = node_ids[&(m.cam_b, m.kp_b)];
+        let root_a = dsu_find(&mut parent, node_a);
+        let root_b = dsu_find(&mut parent, node_b);
+        if root_a == root_b {
+            continue;
+        }
+
+        // (а) Не более одной точки на камеру в объединённом кластере.
+        let mut conflict = false;
+        'camera_conflict: for &na in &members[root_a] {
+            for &nb in &members[root_b] {
+                if nodes[na].0 == nodes[nb].0 {
+                    conflict = true;
+                    break 'camera_conflict;
+                }
+            }
+        }
+        if conflict {
+            continue;
+        }
+
+        // (б) Каждая перекрёстная пара проходит эпиполярный порог.
+        let mut cross_ok = true;
+        'cross: for &na in &members[root_a] {
+            let (cam_a, kp_a) = nodes[na];
+            let pa = undistorted_kps[cam_a][kp_a];
+            for &nb in &members[root_b] {
+                let (cam_b, kp_b) = nodes[nb];
+                let pb = undistorted_kps[cam_b][kp_b];
+                let (lo, hi, p_lo, p_hi) = if cam_a < cam_b {
+                    (cam_a, cam_b, pa, pb)
+                } else {
+                    (cam_b, cam_a, pb, pa)
+                };
+                let Some(f) = &f_pairs[lo][hi] else {
+                    cross_ok = false;
+                    break 'cross;
+                };
+                if sampson_distance(f, &p_lo, &p_hi) >= epipolar_threshold_px {
+                    cross_ok = false;
+                    break 'cross;
+                }
+            }
+        }
+        if !cross_ok {
+            continue;
+        }
+
+        parent[root_b] = root_a;
+        let moved = std::mem::take(&mut members[root_b]);
+        members[root_a].extend(moved);
+    }
+
+    let mut by_root: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
+    for node in 0..nodes.len() {
+        let root = dsu_find(&mut parent, node);
+        let (cam, kp) = nodes[node];
+        by_root
+            .entry(root)
+            .or_insert_with(|| vec![None; num_cameras])[cam] = Some(kp);
+    }
+
+    let mut clusters: Vec<Vec<Option<usize>>> = by_root
+        .into_values()
+        .filter(|cluster| cluster.iter().filter(|kp| kp.is_some()).count() >= 2)
+        .collect();
+    // Детерминированный порядок: лексикографически по (камера, keypoint).
+    clusters.sort_by(|a, b| {
+        let key_a: Vec<(usize, usize)> = a
+            .iter()
+            .enumerate()
+            .filter_map(|(cam, kp)| kp.map(|kp| (cam, kp)))
+            .collect();
+        let key_b: Vec<(usize, usize)> = b
+            .iter()
+            .enumerate()
+            .filter_map(|(cam, kp)| kp.map(|kp| (cam, kp)))
+            .collect();
+        key_a.cmp(&key_b)
+    });
+    clusters
+}
+
+/// Матчинг кадра 0 для произвольного числа камер.
+///
+/// Считает матчи для всех пар `(a, b)`, `0 <= a < b < N`, и склеивает их в
+/// кластеры, видимые минимум двумя камерами. Возвращает координаты сырых
+/// (искажённых) пикселей `[seed][cam]` и число SIFT keypoints по камерам.
+pub fn match_multiview_seeds(
+    images: &[image::DynamicImage],
+    export: &RigExtrinsicsExport,
+    options: &MatchOptions,
+) -> (Vec<Vec<Option<Point2<f64>>>>, Vec<usize>) {
+    let num_cameras = images.len();
+    if num_cameras < 2 {
+        warn!("Нужно минимум 2 изображения для сопоставления");
+        return (vec![], images.iter().map(|_| 0).collect());
+    }
+    if export.cameras.len() < num_cameras {
+        warn!(
+            "В калибровке {} камер, а изображений {}: сопоставление невозможно",
+            export.cameras.len(),
+            num_cameras
+        );
+        return (vec![], vec![0; num_cameras]);
+    }
+
+    let features = extract_features(images, export);
+    let keypoint_counts: Vec<usize> = features.keypoints.iter().map(Vec::len).collect();
+
+    let mut pair_matches: Vec<PairwiseMatch> = Vec::new();
+    for cam_a in 0..num_cameras {
+        for cam_b in (cam_a + 1)..num_cameras {
+            let matches = match_pair(images, export, options, &features, cam_a, cam_b);
+            for m in matches {
+                pair_matches.push(PairwiseMatch {
+                    cam_a,
+                    cam_b,
+                    kp_a: m.ref_idx,
+                    kp_b: m.cam_idx,
+                    distance: m.distance,
+                });
+            }
+        }
+    }
+
+    let clusters = cluster_pairwise_matches(
+        &pair_matches,
+        &features.undistorted,
+        export,
+        options.band_px,
+    );
+    let seeds: Vec<Vec<Option<Point2<f64>>>> = clusters
+        .into_iter()
+        .map(|cluster| {
+            cluster
+                .into_iter()
+                .enumerate()
+                .map(|(cam, kp)| {
+                    kp.map(|idx| {
+                        let keypoint = &features.keypoints[cam][idx];
+                        Point2::new(keypoint.x as f64, keypoint.y as f64)
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    debug!(
+        "Мульти-видовые сиды: {} кластеров (>= 2 камер), keypoints {:?}",
+        seeds.len(),
+        keypoint_counts
+    );
+    (seeds, keypoint_counts)
+}
+
 pub fn match_with_epipolar_constraint(
     images: &[image::DynamicImage],
     export: &RigExtrinsicsExport,
     options: &MatchOptions,
 ) -> (Vec<Vec<FeatureMatch>>, Vec<Vec<KeyPoint>>) {
-    let epipolar_threshold_px = options.band_px;
     let num_cameras = images.len();
     if num_cameras < 2 {
-        warn!("Need at least 2 images for matching");
+        warn!("Нужно минимум 2 изображения для сопоставления");
+        return (vec![], vec![]);
+    }
+    if export.cameras.len() < num_cameras {
+        warn!(
+            "В калибровке {} камер, а изображений {}: сопоставление невозможно",
+            export.cameras.len(),
+            num_cameras
+        );
         return (vec![], vec![]);
     }
 
-    // 1. SIFT (`sift-features`, совместим с OpenCV)
-    let mut all_keypoints: Vec<Vec<KeyPoint>> = Vec::with_capacity(num_cameras);
-    let mut all_descriptors: Vec<Vec<Vec<f32>>> = Vec::with_capacity(num_cameras);
-
-    for (i, img) in images.iter().enumerate() {
-        let (kp, desc) = detect_sift_features(img);
-        debug!("Camera {i}: {} keypoints", kp.len());
-        all_keypoints.push(kp);
-        all_descriptors.push(desc);
-    }
-
-    // 2. Undistort all keypoints
-    let undistorted_kps: Vec<Vec<Point2<f64>>> = all_keypoints
-        .iter()
-        .enumerate()
-        .map(|(cam_i, kps)| {
-            let pixels: Vec<Point2<f64>> = kps
-                .iter()
-                .map(|kp| Point2::new(kp.x as f64, kp.y as f64))
-                .collect();
-            undistort_points(&pixels, &export.cameras[cam_i])
-        })
-        .collect();
-
-    // 3. Fundamental matrix
-    let f = compute_fundamental_matrix(export);
-
-    // 4. Пространственный индекс по координатам (см. PointGrid ниже)
-
-    // Lowe-ratio считается по КВАДРАТАМ расстояний (так дешевле): 0.75² = 0.5625.
-    let ratio_threshold: f32 = options.ratio;
-
-    let width = images[0].width() as f64;
-    let height = images[0].height() as f64;
-    let band = epipolar_threshold_px;
-    let wide_band = band * 3.0;
-    // Обход сетки должен покрывать всю широкую полосу по Sampson:
-    // при равных камерах допуск по линии до √2·wide_band, плюс полшага вдоль линии (N20).
-    let perp_bound = wide_band * std::f64::consts::SQRT_2;
-    let search_radius_px = (perp_bound * perp_bound + (0.5 * GRID_STEP).powi(2)).sqrt();
-
+    let features = extract_features(images, export);
     let mut all_matches: Vec<Vec<FeatureMatch>> = Vec::with_capacity(num_cameras - 1);
-
     for cam_i in 1..num_cameras {
-        let cam_descriptors = &all_descriptors[cam_i];
-        let depth_check = if options.depth_enabled() {
-            DepthCheck::new(export, 0, cam_i)
-        } else {
-            None
-        };
-        // Порядок операций: СНАЧАЛА геометрия (полоса + коридор), ПОТОМ дескриптор.
-        // Раньше дескриптор решал первым, и в пул из 64 соседей попадало лишь
-        // 3.3% пар, лежащих у линии: истинная пара отбрасывалась до проверки.
-        let grid0 = PointGrid::new(&undistorted_kps[0], width, height, GRID_CELL);
-        let mut marks0 = vec![0u32; undistorted_kps[0].len()];
-        let mut generation0 = 0u32;
-        let mut forward_matches: Vec<FeatureMatch> = Vec::new();
-        // Кандидаты (единицы — пары точка×кандидат).
-        let mut cand_band = 0usize;
-        let mut cand_depth = 0usize;
-        // Запросы (единицы — точки камеры 1).
-        let mut q_only_single = 0usize;
-        let mut q_empty = 0usize;
-        let mut q_ratio = 0usize;
-        let mut q_truncated = 0usize;
-
-        let view = PairMatchView {
-            f: &f,
-            kps: [
-                undistorted_kps[0].as_slice(),
-                undistorted_kps[cam_i].as_slice(),
-            ],
-            descriptors: [all_descriptors[0].as_slice(), cam_descriptors.as_slice()],
-            depth_check: depth_check.as_ref(),
-            band,
-            wide_band,
-            search_radius_px,
-            depth_min_mm: options.depth_min_mm,
-            depth_max_mm: options.depth_max_mm,
-            ratio: ratio_threshold,
-        };
-
-        for (cam_idx, desc) in cam_descriptors.iter().enumerate() {
-            generation0 += 1;
-            let p1 = undistorted_kps[cam_i][cam_idx];
-            // Эпиполярная линия в камере 0: Fᵀ·x1.
-            let l = f.transpose() * Vector3::new(p1.x, p1.y, 1.0);
-            let Some(mut segment) = epipolar_line_segment(&l, width, height) else {
-                q_empty += 1;
-                continue;
-            };
-            // Коридор глубин урезает линию до участка, где вообще может быть объект.
-            // Если задана только одна граница, отрезок не урезаем: сама граница
-            // проверяется по каждому кандидату ниже.
-            let endpoints = depth_check.as_ref().and_then(|check| {
-                check.depth_endpoints(&p1, options.depth_min_mm, options.depth_max_mm)
-            });
-            segment.trim_to_depth_endpoints(endpoints);
-            if segment.s_lo > segment.s_hi {
-                q_empty += 1;
-                continue;
-            }
-
-            // Два лучших кандидата по дескриптору среди геометрически валидных,
-            // с пометкой «в полосе». Это и есть Lowe-тест в классическом виде:
-            // лучший должен быть в полосе и заметно лучше второго.
-            let walk = walk_epipolar_line(
-                &segment,
-                &grid0,
-                &mut marks0,
-                generation0,
-                search_radius_px,
-                |idx| {
-                    let q = undistorted_kps[0][idx];
-                    let sampson = sampson_distance(&f, &q, &p1);
-                    if sampson > wide_band {
-                        cand_band += 1;
-                        return None;
-                    }
-                    if let Some(check) = &depth_check {
-                        let Some(depth) = check.depth(&q, &p1) else {
-                            cand_depth += 1;
-                            return None;
-                        };
-                        let too_near = options.depth_min_mm > 0.0 && depth < options.depth_min_mm;
-                        let too_far = options.depth_max_mm > 0.0 && depth > options.depth_max_mm;
-                        if too_near || too_far {
-                            cand_depth += 1;
-                            return None;
-                        }
-                    }
-                    let cost = descriptor_sq_distance(desc, &all_descriptors[0][idx]);
-                    Some((cost, sampson <= band))
-                },
-            );
-            if walk.truncated {
-                q_truncated += 1;
-            }
-            match walk.best {
-                None => q_empty += 1,
-                // Лучший кандидат вне полосы — это заведомо не та точка.
-                Some((_, _, false)) => q_empty += 1,
-                Some((ref_idx, distance, true)) => {
-                    if walk.second.is_infinite() {
-                        q_only_single += 1;
-                    }
-                    if distance < ratio_threshold * walk.second {
-                        forward_matches.push(FeatureMatch {
-                            ref_idx,
-                            cam_idx,
-                            distance,
-                        });
-                    } else {
-                        q_ratio += 1;
-                    }
-                }
-            }
-        }
-
-        // Взаимная (2-way) проверка: прямой проход мог принять одностороннюю
-        // пару, у которой в обратную сторону лучший кандидат — другой (11.4).
-        let w1 = images[cam_i].width() as f64;
-        let h1 = images[cam_i].height() as f64;
-        let mutual = mutual_pass(&view, forward_matches, w1, h1);
-        let mut cam_matches = mutual.matches;
-        let q_non_mutual = mutual.non_mutual;
-        let q_rev_truncated = mutual.truncated;
-        cand_band += mutual.cand_band;
-        cand_depth += mutual.cand_depth;
-
-        // Один-к-одному: на точку камеры 0 могло претендовать несколько
-        // запросов РАЗНЫХ камер; оставляем лучшую по дескриптору.
-        cam_matches.sort_by(|a, b| {
-            a.ref_idx.cmp(&b.ref_idx).then(
-                a.distance
-                    .partial_cmp(&b.distance)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-        });
-        cam_matches.dedup_by(|later, earlier| later.ref_idx == earlier.ref_idx);
-        let before_pos_dedup = cam_matches.len();
-        let cam_matches = dedup_matches_by_position(
-            cam_matches,
-            &all_keypoints[0],
-            &all_keypoints[cam_i],
-            SEED_DEDUP_RADIUS_PX,
-        );
-        let dup_pos = before_pos_dedup - cam_matches.len();
-
-        debug!(
-            "Камера 0 → {cam_i}: {} пар из {} запросов (убрано дублей по позиции: {dup_pos}); запросы: пусто {q_empty}, ratio {q_ratio}, без второго кандидата (singleton) {q_only_single}, обрезано лимитом {q_truncated}; взаимная проверка отсеяла {q_non_mutual}, обратных обрезано {q_rev_truncated}; кандидаты: вне широкой полосы {cand_band}, вне коридора {cand_depth}",
-            cam_matches.len(),
-            cam_descriptors.len()
-        );
-        all_matches.push(cam_matches);
+        all_matches.push(match_pair(images, export, options, &features, 0, cam_i));
     }
-
-    (all_matches, all_keypoints)
+    (all_matches, features.keypoints)
 }
+
 
 #[cfg(test)]
 mod triangulation_tests {
@@ -1814,12 +2226,50 @@ per_cam_reproj_errors: [0.0, 0.0]
         serde_yml::from_str(&yaml).expect("синтетическая калибровка должна десериализоваться")
     }
 
+    /// Синтетический риг с произвольным числом камер (одинаковые K, нулевая
+    /// дисторсия, оптические оси параллельны +Z, камера i в центре `centers[i]`).
+    /// Собирается через YAML, потому что `RigExtrinsicsExport` `#[non_exhaustive]`.
+    fn synthetic_export_centers(centers: &[[f64; 3]]) -> RigExtrinsicsExport {
+        let mut yaml = String::from("kind: rig_extrinsics\nschema_version: 1\ncameras:\n");
+        for _ in centers {
+            yaml.push_str(
+                "  - projection: {type: pinhole}\n\
+                 \x20   distortion: {type: brown_conrady5, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}\n\
+                 \x20   sensor: {type: identity}\n\
+                 \x20   intrinsics: {fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 400.0}\n",
+            );
+        }
+        yaml.push_str("cam_se3_rig:\n");
+        for center in centers {
+            yaml.push_str(&format!(
+                "  - rotation: [0.0, 0.0, 0.0, 1.0]\n    translation: [{}, {}, {}]\n",
+                -center[0], -center[1], -center[2]
+            ));
+        }
+        yaml.push_str("rig_se3_target: []\nmean_reproj_error: 0.0\nper_cam_reproj_errors: [");
+        let errors: Vec<&str> = centers.iter().map(|_| "0.0").collect();
+        yaml.push_str(&errors.join(", "));
+        yaml.push_str("]\n");
+        serde_yml::from_str(&yaml).expect("синтетическая многокамерная калибровка")
+    }
+
     /// Проекция точки из координат камеры через K: u = cx + fx·x/z, v = cy + fy·y/z
     fn pixel(x_cam: f64, y_cam: f64, z_cam: f64) -> Point2<f64> {
         Point2::new(
             640.0 + 1000.0 * x_cam / z_cam,
             400.0 + 1000.0 * y_cam / z_cam,
         )
+    }
+
+    /// Проекции истинной 3D-точки во все камеры рига.
+    fn project_truth(export: &RigExtrinsicsExport, truth: &Point3<f64>) -> Vec<Point2<f64>> {
+        build_projection_matrices(export)
+            .iter()
+            .map(|p| {
+                let q = p * truth.to_homogeneous();
+                Point2::new(q.x / q.z, q.y / q.z)
+            })
+            .collect()
     }
 
     /// Коридор глубин должен мерить именно то, что ожидает калибровка:
@@ -2076,6 +2526,36 @@ per_cam_reproj_errors: [0.0, 0.0]
     }
 
     #[test]
+    fn add_color_multiview_uses_first_visible_camera_and_own_bounds() {
+        let mut rgb0 = image::RgbImage::new(2, 2);
+        rgb0.put_pixel(0, 0, image::Rgb([10, 20, 30]));
+        let mut rgb1 = image::RgbImage::new(3, 3);
+        rgb1.put_pixel(1, 1, image::Rgb([40, 50, 60]));
+        let images = vec![
+            image::DynamicImage::ImageRgb8(rgb0),
+            image::DynamicImage::ImageRgb8(rgb1),
+        ];
+        let mut cloud = PointCloud {
+            points: vec![
+                PointContainer::new(Point3::new(0.0, 0.0, 1.0), 1.0);
+                4
+            ],
+            timestamp: 0,
+        };
+        let observations = vec![
+            vec![None, Some(Point2::new(1.5, 1.5))],
+            vec![Some(Point2::new(0.5, 0.5)), Some(Point2::new(1.5, 1.5))],
+            vec![Some(Point2::new(5.0, 5.0)), Some(Point2::new(1.5, 1.5))],
+            vec![None, Some(Point2::new(5.0, 5.0))],
+        ];
+        add_color_to_point_cloud_multiview(&mut cloud, &observations, &images);
+        assert_eq!(cloud.points[0].color, Some((40, 50, 60)));
+        assert_eq!(cloud.points[1].color, Some((10, 20, 30)));
+        assert_eq!(cloud.points[2].color, Some((40, 50, 60)));
+        assert_eq!(cloud.points[3].color, None);
+    }
+
+    #[test]
     fn dedup_matches_by_position_keeps_best_descriptor_and_drops_duplicates() {
         let kp = |x: f32, y: f32| KeyPoint {
             x,
@@ -2267,5 +2747,215 @@ per_cam_reproj_errors: [0.0, 0.0]
             refined_cost < raw_cost - 1e-4,
             "уточнение должно строго снижать ошибку репроекции: refined={refined_cost}, raw_dlt={raw_cost}"
         );
+    }
+
+    #[test]
+    fn fundamental_matrix_pair_three_camera_rig_is_zero_on_exact_correspondences() {
+        let export = synthetic_export_centers(&[
+            [0.0, 0.0, 0.0],
+            [-0.5, 0.0, 0.0],
+            [0.0, -0.8, 0.0],
+        ]);
+        let truth = Point3::new(0.2, 0.3, 2.0);
+        let px = project_truth(&export, &truth);
+        for (a, b) in [(0usize, 1usize), (1, 2), (0, 2)] {
+            let f = compute_fundamental_matrix_pair(&export, a, b);
+            let d = sampson_distance(&f, &px[a], &px[b]);
+            assert!(d < 1e-9, "пара ({a},{b}) дала Sampson {d}");
+        }
+        // Обёртка для двух камер совпадает с парой (0, 1).
+        let export2 = synthetic_export(0.5);
+        let f_wrapper = compute_fundamental_matrix(&export2);
+        let f_pair = compute_fundamental_matrix_pair(&export2, 0, 1);
+        assert!((f_wrapper - f_pair).abs().max() < 1e-12);
+    }
+
+    #[test]
+    fn triangulate_points_variable_uses_only_active_cameras() {
+        let export = synthetic_export_centers(&[
+            [0.0, 0.0, 0.0],
+            [-0.5, 0.0, 0.0],
+            [0.0, -0.8, 0.0],
+        ]);
+        let truth = Point3::new(0.2, 0.3, 2.0);
+        let px = project_truth(&export, &truth);
+        let observations = vec![
+            vec![Some(px[0]), Some(px[1]), Some(px[2])],
+            vec![None, Some(px[1]), Some(px[2])],
+            vec![Some(px[0]), None, Some(px[2])],
+            vec![None, Some(px[1]), None],
+        ];
+        let (points, mask) = triangulate_points_variable(&observations, &export).unwrap();
+        assert_eq!(mask, vec![true, true, true, false]);
+        assert_eq!(points.len(), 3);
+        for (i, point) in points.iter().enumerate() {
+            let err = (point.p - truth).norm();
+            assert!(err < 1e-6, "точка {i}: ошибка {err}");
+        }
+    }
+
+    #[test]
+    fn has_min_parallax_accepts_wide_pair_among_three_cameras() {
+        let point = Point3::new(0.0, 0.0, 1.0);
+        let small = 0.5f64.to_radians().tan();
+        let wide = 40.0f64.to_radians().tan();
+        let centers = vec![
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(small, 0.0, 0.0),
+            Vector3::new(wide, 0.0, 0.0),
+        ];
+        assert!(
+            has_min_parallax(&point, &centers, 2.0),
+            "пара с углом 40° должна проходить порог 2°"
+        );
+        assert!(
+            !has_min_parallax(&point, &centers[..2], 2.0),
+            "пара с углом 0.5° не должна проходить порог 2°"
+        );
+        let at_point = vec![
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(wide, 0.0, 0.0),
+        ];
+        assert!(
+            !has_min_parallax(&point, &at_point, 2.0),
+            "нулевой луч должен отбраковывать точку"
+        );
+    }
+
+    #[test]
+    fn filter_tracks_by_epipolar_checks_all_visible_pairs_in_three_camera_rig() {
+        let export = synthetic_export_centers(&[
+            [0.0, 0.0, 0.0],
+            [-0.5, 0.0, 0.0],
+            [0.0, -0.8, 0.0],
+        ]);
+        let truth = Point3::new(0.2, 0.3, 2.0);
+        let px = project_truth(&export, &truth);
+        let bad2 = Point2::new(px[2].x + 40.0, px[2].y + 40.0);
+        let good = vec![Some(px[0]), Some(px[1]), Some(px[2])];
+        let bad = vec![Some(px[0]), Some(px[1]), Some(bad2)];
+        let no_cam0 = vec![None, Some(px[1]), Some(px[2])];
+        let observations = vec![good.clone(), bad, no_cam0];
+        let (filtered, keep, residuals) =
+            filter_tracks_by_epipolar(&observations, &export, 15.0);
+        assert_eq!(keep, vec![0, 2]);
+        assert_eq!(filtered.len(), 2);
+        assert!(residuals[0] < 1e-9, "валидный трек: {}", residuals[0]);
+        assert!(
+            residuals[1] > 15.0,
+            "нарушение пары с камерой 2 должно ловиться: {}",
+            residuals[1]
+        );
+        assert!(
+            residuals[2] < 1e-9,
+            "валидная пара (1,2) при cam0 = None: {}",
+            residuals[2]
+        );
+        let f01 = compute_fundamental_matrix_pair(&export, 0, 1);
+        assert!(sampson_distance(&f01, &px[0], &px[1]) < 1e-9);
+        let f12 = compute_fundamental_matrix_pair(&export, 1, 2);
+        assert!(sampson_distance(&f12, &px[1], &bad2) > 15.0);
+    }
+
+    #[test]
+    fn cluster_pairwise_matches_merges_consistent_and_blocks_bad_sampson() {
+        let export = synthetic_export_centers(&[
+            [0.0, 0.0, 0.0],
+            [-0.5, 0.0, 0.0],
+            [0.0, -0.8, 0.0],
+        ]);
+        let truth = Point3::new(0.2, 0.3, 2.0);
+        let px = project_truth(&export, &truth);
+        let undistorted = vec![vec![px[0]], vec![px[1]], vec![px[2]]];
+        let edges = vec![
+            PairwiseMatch {
+                cam_a: 0,
+                cam_b: 1,
+                kp_a: 0,
+                kp_b: 0,
+                distance: 0.1,
+            },
+            PairwiseMatch {
+                cam_a: 1,
+                cam_b: 2,
+                kp_a: 0,
+                kp_b: 0,
+                distance: 0.2,
+            },
+        ];
+        let clusters = cluster_pairwise_matches(&edges, &undistorted, &export, 3.0);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0], vec![Some(0), Some(0), Some(0)]);
+
+        // Точка камеры 2 лежит на луче камеры 1 через P: Sampson(1,2) = 0,
+        // но Sampson(0,2) нарушен — транзитивное слияние должно быть
+        // заблокировано.
+        let cam1_center = Vector3::new(-0.5, 0.0, 0.0);
+        let q = truth + (truth.coords - cam1_center) * 0.5;
+        let qpx = project_truth(&export, &q);
+        let undistorted_bad = vec![vec![px[0]], vec![px[1]], vec![qpx[2]]];
+        let f12 = compute_fundamental_matrix_pair(&export, 1, 2);
+        let f02 = compute_fundamental_matrix_pair(&export, 0, 2);
+        assert!(
+            sampson_distance(&f12, &px[1], &qpx[2]) < 1e-9,
+            "пара (1,2) должна быть согласована"
+        );
+        assert!(
+            sampson_distance(&f02, &px[0], &qpx[2]) > 3.0,
+            "пара (0,2) должна нарушать порог"
+        );
+        let clusters_bad = cluster_pairwise_matches(&edges, &undistorted_bad, &export, 3.0);
+        assert_eq!(clusters_bad.len(), 1);
+        assert_eq!(clusters_bad[0], vec![Some(0), Some(0), None]);
+    }
+
+    #[test]
+    fn cluster_pairwise_matches_blocks_two_points_of_same_camera() {
+        let export = synthetic_export_centers(&[
+            [0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [-2.0, 0.0, 0.0],
+        ]);
+        let undistorted = vec![
+            vec![Point2::new(100.0, 400.0)],
+            vec![Point2::new(200.0, 400.0), Point2::new(300.0, 400.0)],
+            vec![Point2::new(400.0, 400.0)],
+        ];
+        // При коллинеарных камерах одинаковый y даёт нулевой Sampson для
+        // любой пары, поэтому слияние блокирует именно конфликт камер.
+        for (a, b, ka, kb) in [(0usize, 1usize, 0usize, 0usize), (1, 2, 1, 0), (0, 2, 0, 0)] {
+            let f = compute_fundamental_matrix_pair(&export, a, b);
+            let d = sampson_distance(&f, &undistorted[a][ka], &undistorted[b][kb]);
+            assert!(d < 1e-9, "пара ({a},{b}) должна быть геометрически согласована");
+        }
+        let edges = vec![
+            PairwiseMatch {
+                cam_a: 0,
+                cam_b: 1,
+                kp_a: 0,
+                kp_b: 0,
+                distance: 0.1,
+            },
+            PairwiseMatch {
+                cam_a: 1,
+                cam_b: 2,
+                kp_a: 1,
+                kp_b: 0,
+                distance: 0.2,
+            },
+            PairwiseMatch {
+                cam_a: 0,
+                cam_b: 2,
+                kp_a: 0,
+                kp_b: 0,
+                distance: 0.3,
+            },
+        ];
+        let clusters = cluster_pairwise_matches(&edges, &undistorted, &export, 3.0);
+        assert_eq!(clusters.len(), 2, "конфликт камер не должен склеивать кластеры");
+        let first = vec![Some(0), Some(0), None];
+        let second = vec![None, Some(1), Some(0)];
+        assert_eq!(clusters[0], first);
+        assert_eq!(clusters[1], second);
     }
 }

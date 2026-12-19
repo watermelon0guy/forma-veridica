@@ -6,10 +6,9 @@ use lib_cv::calibration::{
 };
 use lib_cv::dic::{DicImage, IcgnLosses, IcgnTracker};
 use lib_cv::reconstruction::{
-    MatchOptions, PointCloud, add_color_to_point_cloud, compute_epipolar_residuals,
-    filter_matches_by_epipolar_with_residuals, filter_point_cloud_by_confidence,
-    gather_points_2d_from_matches, match_with_epipolar_constraint, min_visible_match_set,
-    save_point_cloud_with_pts, triangulate_points_multiple, undistort_points,
+    MatchOptions, PointCloud, add_color_to_point_cloud_multiview,
+    filter_point_cloud_by_confidence, filter_tracks_by_epipolar, match_multiview_seeds,
+    save_point_cloud_with_pts, triangulate_points_variable, undistort_points,
 };
 use lib_cv::tracking::{
     Track, TrackLosses, TrackPoint3d, TrackTableWriter, build_pyramids, track_from_anchor,
@@ -121,7 +120,7 @@ enum TrackerState {
     Icgn {
         tracker: IcgnTracker,
         prev_dic: Vec<DicImage>,
-        last_zncc: Vec<[f32; 2]>,
+        last_zncc: Vec<Vec<Option<f32>>>,
         total_losses: IcgnLosses,
     },
 }
@@ -630,11 +629,10 @@ pub fn run_reconstruction(
         return Err("frame_step должен быть больше нуля".into());
     }
 
-    // 15.1: эпиполярная геометрия строится для пары камер; при N > 2
-    // filter_matches_by_epipolar/триангуляция паникуют. Отказываем явно.
-    if num_cameras != 2 {
+    // Эпиполярная геометрия и триангуляция требуют минимум двух камер.
+    if num_cameras < 2 {
         return Err(format!(
-            "Реконструкция поддерживает ровно 2 камеры, в калибровке их {num_cameras} (см. 15.1)"
+            "Реконструкция требует минимум 2 камеры, в калибровке их {num_cameras} (см. 15.1)"
         ));
     }
 
@@ -725,56 +723,42 @@ pub fn run_reconstruction(
         depth_min_mm: config.params.depth_min_mm,
         depth_max_mm: config.params.depth_max_mm,
     };
-    let (all_matches, all_keypoints) =
-        match_with_epipolar_constraint(&first_frames, calibration_data, &match_options);
-
-    let filtered_matches = min_visible_match_set(&all_matches, all_keypoints[0].len());
+    let (seeds_raw, keypoint_counts) =
+        match_multiview_seeds(&first_frames, calibration_data, &match_options);
 
     // 17.4 + 16.1: пустой матчинг — это отказ, а не «успешная пустая реконструкция».
-    // `min_visible_match_set` возвращает по одному списку на целевую камеру,
-    // поэтому число пар — длина внутреннего списка, а не внешнего вектора.
-    let matched_pairs = filtered_matches.first().map_or(0, Vec::len);
-    if matched_pairs == 0 {
-        let swapped_pairs = if first_frames.len() >= 2 {
-            let swapped_frames = vec![first_frames[1].clone(), first_frames[0].clone()];
-            let (swapped_matches, swapped_keypoints) =
-                match_with_epipolar_constraint(&swapped_frames, calibration_data, &match_options);
-            let ref_keypoints = swapped_keypoints
-                .first()
-                .map(|keypoints| keypoints.len())
-                .unwrap_or(0);
-            min_visible_match_set(&swapped_matches, ref_keypoints)
-                .first()
-                .map_or(0, Vec::len)
+    if seeds_raw.is_empty() {
+        let mut message = if num_cameras == 2 {
+            format!(
+                "Кадр 0: ни одной пары не прошло матчинг/эпиполярный гейт (SIFT слева {}, справа {}). \
+                 Проверьте калибровку, порядок камер и разрешение.",
+                keypoint_counts[0], keypoint_counts[1]
+            )
         } else {
-            0
+            format!(
+                "Кадр 0: ни одного мульти-видового сида (>= 2 камер) не прошло матчинг/эпиполярный гейт \
+                 (SIFT по камерам: {:?}). Проверьте калибровку, порядок камер и разрешение.",
+                keypoint_counts
+            )
         };
-        let mut message = format!(
-            "Кадр 0: ни одной пары не прошло матчинг/эпиполярный гейт (SIFT слева {}, справа {}). \
-             Проверьте калибровку, порядок камер и разрешение.",
-            all_keypoints[0].len(),
-            all_keypoints.get(1).map(|k| k.len()).unwrap_or(0)
-        );
-        if swapped_pairs > 0 {
-            message.push_str(&format!(
-                " Возможно, камеры перепутаны местами: при обратном порядке найдено {swapped_pairs} пар!"
-            ));
+        if num_cameras == 2 {
+            let swapped_frames = vec![first_frames[1].clone(), first_frames[0].clone()];
+            let (swapped_seeds, _) =
+                match_multiview_seeds(&swapped_frames, calibration_data, &match_options);
+            if !swapped_seeds.is_empty() {
+                message.push_str(&format!(
+                    " Возможно, камеры перепутаны местами: при обратном порядке найдено {} пар!",
+                    swapped_seeds.len()
+                ));
+            }
         }
         return Err(message);
     }
 
-    let points_2d_raw = gather_points_2d_from_matches(&filtered_matches, &all_keypoints);
-
-    // Matching already did epipolar filtering internally,
-    // go straight to undistort + triangulate
-    let mut undistorted: Vec<Vec<_>> = Vec::with_capacity(num_cameras);
-    for cam_i in 0..num_cameras {
-        let undist = undistort_points(&points_2d_raw[cam_i], &calibration_data.cameras[cam_i]);
-        undistorted.push(undist);
-    }
-
+    let undistorted_observations = undistort_observations(&seeds_raw, calibration_data);
     let (mut points_3d, binary_mask) =
-        triangulate_points_multiple(&undistorted, calibration_data).map_err(|e| e.to_string())?;
+        triangulate_points_variable(&undistorted_observations, calibration_data)
+            .map_err(|e| e.to_string())?;
 
     // Идентификаторы сидов проставляем ДО фильтров облака: по ним находим,
     // какие сиды выжили после confidence и коридора глубин кадра 0.
@@ -793,9 +777,14 @@ pub fn run_reconstruction(
         timestamp: current_frame,
     };
 
-    let filtered_points = apply_mask(&points_2d_raw[0], &binary_mask);
+    let filtered_points: Vec<Vec<Option<Point2<f64>>>> = seeds_raw
+        .iter()
+        .zip(binary_mask.iter())
+        .filter(|(_, ok)| **ok)
+        .map(|(obs, _)| obs.clone())
+        .collect();
 
-    add_color_to_point_cloud(&mut cloud, &filtered_points, &first_frames[0]);
+    add_color_to_point_cloud_multiview(&mut cloud, &filtered_points, &first_frames);
 
     let before = cloud.points.len();
     filter_point_cloud_by_confidence(&mut cloud, config.params.min_confidence);
@@ -834,7 +823,11 @@ pub fn run_reconstruction(
 
     // Сырая эпиполярная невязка сидов до гейта — метрика точности §0.
     // Считаем только по выжившим сидам, чтобы метрика соответствовала облаку.
-    let seed_residuals = compute_epipolar_residuals(&undistorted, calibration_data);
+    let (_, _, seed_residuals) = filter_tracks_by_epipolar(
+        &undistorted_observations,
+        calibration_data,
+        config.params.epipolar_threshold_px,
+    );
     let residuals0: Vec<f64> = survivor_seed_indices
         .iter()
         .map(|&seed_idx| seed_residuals[seed_idx])
@@ -865,8 +858,12 @@ pub fn run_reconstruction(
 
     // N18: таблица треков пишется потоково, чтобы пережить сбой на любом шаге.
     let mut table_writer = match config.params.tracker {
-        TrackerKind::Lk => TrackTableWriter::create(&config.output_dir.join("tracks.csv")),
-        TrackerKind::Icgn => TrackTableWriter::create_icgn(&config.output_dir.join("tracks.csv")),
+        TrackerKind::Lk => {
+            TrackTableWriter::create(&config.output_dir.join("tracks.csv"), num_cameras)
+        }
+        TrackerKind::Icgn => {
+            TrackTableWriter::create_icgn(&config.output_dir.join("tracks.csv"), num_cameras)
+        }
     }
     .map_err(|e| format!("Не удалось создать таблицу треков: {e}"))?;
     let mut table_rows = 0usize;
@@ -877,13 +874,7 @@ pub fn run_reconstruction(
         .iter()
         .enumerate()
         .map(|(new_id, &seed_idx)| {
-            Track::new(
-                new_id as u64,
-                [
-                    points_2d_raw[0][seed_idx],
-                    points_2d_raw[1][seed_idx],
-                ],
-            )
+            Track::new(new_id as u64, seeds_raw[seed_idx].clone())
         })
         .collect();
     info!("Сидов на якоре: {}", tracks.len());
@@ -899,8 +890,10 @@ pub fn run_reconstruction(
         },
         TrackerKind::Icgn => {
             let prev_dic: Vec<DicImage> = first_gray.iter().map(DicImage::from_gray).collect();
-            let seeds: Vec<[Point2<f64>; 2]> = tracks.iter().map(|t| t.anchor).collect();
-            let tracker = IcgnTracker::new(&prev_dic, &seeds, config.params.icgn.window_radius);
+            let seeds: Vec<Vec<Option<Point2<f64>>>> =
+                tracks.iter().map(|t| t.anchor.clone()).collect();
+            let first_refs: Vec<&DicImage> = prev_dic.iter().collect();
+            let tracker = IcgnTracker::new(&first_refs, &seeds, &config.params.icgn);
             info!(
                 "IC-GN: сидов {}, окно {}x{}, поиск {}",
                 seeds.len(),
@@ -911,7 +904,10 @@ pub fn run_reconstruction(
             TrackerState::Icgn {
                 tracker,
                 prev_dic,
-                last_zncc: vec![[1.0, 1.0]; tracks.len()],
+                last_zncc: tracks
+                    .iter()
+                    .map(|t| t.anchor.iter().map(|p| p.map(|_| 1.0f32)).collect())
+                    .collect(),
                 total_losses: IcgnLosses::default(),
             }
         }
@@ -945,12 +941,17 @@ pub fn run_reconstruction(
     // при этом 3D-координаты уже готовы после триангуляции и фильтров.
     for track in &tracks {
         let pt3 = ply0_by_track.get(&track.id).copied();
+        let initial_zncc: Vec<Option<f32>> = track
+            .anchor
+            .iter()
+            .map(|pos| pos.map(|_| 1.0f32))
+            .collect();
         match config.params.tracker {
             TrackerKind::Lk => table_writer
                 .write_row(track, 0, Some(first_pts_micros), pt3)
                 .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?,
             TrackerKind::Icgn => table_writer
-                .write_icgn_row(track, 0, Some(first_pts_micros), pt3, [1.0, 1.0])
+                .write_icgn_row(track, 0, Some(first_pts_micros), pt3, &initial_zncc)
                 .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?,
         }
         table_rows += 1;
@@ -1047,11 +1048,13 @@ pub fn run_reconstruction(
                     .filter(|(_, t)| !t.state.is_dead())
                     .map(|(i, _)| i)
                     .collect();
-                let anchor_points: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-                    .map(|cam| active.iter().map(|&i| tracks[i].current[cam]).collect())
+                let anchor_points: Vec<Vec<Option<Point2<f64>>>> = active
+                    .iter()
+                    .map(|&i| tracks[i].current.clone())
                     .collect();
-                let predicted: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-                    .map(|cam| active.iter().map(|&i| tracks[i].predicted[cam]).collect())
+                let predicted: Vec<Vec<Option<Point2<f64>>>> = active
+                    .iter()
+                    .map(|&i| tracks[i].predicted.clone())
                     .collect();
 
                 let (outcomes, losses) = track_from_anchor(
@@ -1070,7 +1073,11 @@ pub fn run_reconstruction(
                     let outcome = &outcomes[k];
                     let track = &mut tracks[i];
                     if outcome.ok {
-                        track.accept(outcome.pos, outcome.fb_px, outcome.error);
+                        track.accept(
+                            outcome.pos.clone(),
+                            outcome.fb_px.clone(),
+                            outcome.error.clone(),
+                        );
                     } else {
                         track.reject();
                     }
@@ -1092,8 +1099,15 @@ pub fn run_reconstruction(
                 total_losses,
             } => {
                 let curr_dic: Vec<DicImage> = curr_gray.iter().map(DicImage::from_gray).collect();
+                let prev_refs: Vec<&DicImage> = prev_dic.iter().collect();
+                let curr_refs: Vec<&DicImage> = curr_dic.iter().collect();
                 let (outcomes, losses) =
-                    tracker.step(frame_idx, prev_dic.as_slice(), &curr_dic, &config.params.icgn);
+                    tracker.step(
+                        frame_idx as u64,
+                        &prev_refs,
+                        &curr_refs,
+                        &config.params.icgn,
+                    );
                 total_losses.merge(&losses);
 
                 for (i, outcome) in outcomes.iter().enumerate() {
@@ -1102,8 +1116,12 @@ pub fn run_reconstruction(
                     };
                     let track = &mut tracks[i];
                     if outcome.ok {
-                        track.accept(outcome.pos, [0.0; 2], [0.0; 2]);
-                        last_zncc[i] = outcome.zncc;
+                        track.accept(
+                            outcome.pos.clone(),
+                            vec![None; num_cameras],
+                            vec![None; num_cameras],
+                        );
+                        last_zncc[i] = outcome.zncc.clone();
                     } else {
                         track.reject();
                     }
@@ -1127,31 +1145,24 @@ pub fn run_reconstruction(
             .map(|(idx, _)| idx)
             .collect();
 
-        let raw: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-            .map(|cam| {
-                live_indices
-                    .iter()
-                    .map(|&idx| tracks[idx].current[cam])
-                    .collect()
-            })
+        let raw: Vec<Vec<Option<Point2<f64>>>> = live_indices
+            .iter()
+            .map(|&idx| tracks[idx].current.clone())
             .collect();
-        let undistorted: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-            .map(|cam| undistort_points(&raw[cam], &calibration_data.cameras[cam]))
-            .collect();
+        let undistorted = undistort_observations(&raw, calibration_data);
 
         // Эпиполярный гейт остаётся: LK может уехать вдоль линии, и без него
         // в облако попадают точки, которых нет в этой паре.
-        let (undistorted_ok, keep, raw_residuals) = filter_matches_by_epipolar_with_residuals(
+        let (undistorted_ok, keep, raw_residuals) = filter_tracks_by_epipolar(
             &undistorted,
             calibration_data,
             config.params.epipolar_threshold_px,
         );
-        let raw_ok: Vec<Vec<Point2<f64>>> = (0..num_cameras)
-            .map(|cam| keep.iter().map(|&i| raw[cam][i]).collect())
-            .collect();
+        let raw_ok: Vec<Vec<Option<Point2<f64>>>> =
+            keep.iter().map(|&i| raw[i].clone()).collect();
 
         let (mut points_3d, binary_mask) =
-            triangulate_points_multiple(&undistorted_ok, calibration_data)
+            triangulate_points_variable(&undistorted_ok, calibration_data)
                 .map_err(|e| e.to_string())?;
 
         // Вершина облака соответствует живому треку из `live_indices[keep_idx]`;
@@ -1174,8 +1185,13 @@ pub fn run_reconstruction(
             points: points_3d,
             timestamp: frame_idx,
         };
-        let filtered_points = apply_mask(&raw_ok[0], &binary_mask);
-        add_color_to_point_cloud(&mut cloud, &filtered_points, &curr_frames[0]);
+        let filtered_points: Vec<Vec<Option<Point2<f64>>>> = raw_ok
+            .iter()
+            .zip(binary_mask.iter())
+            .filter(|(_, ok)| **ok)
+            .map(|(obs, _)| obs.clone())
+            .collect();
+        add_color_to_point_cloud_multiview(&mut cloud, &filtered_points, &curr_frames);
         filter_point_cloud_by_confidence(&mut cloud, config.params.min_confidence);
         // Коридор глубин держим и на кадрах > 0: эпиполярный гейт ловит только
         // поперечное отклонение, уехавшая вдоль линии точка проходит его молча.
@@ -1245,7 +1261,7 @@ pub fn run_reconstruction(
                         frame_idx as u64,
                         Some(pts_micros),
                         pt3,
-                        last_zncc[idx],
+                        &last_zncc[idx],
                     )
                     .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?,
             }
@@ -1556,12 +1572,31 @@ fn clear_previous_clouds(dir: &Path) -> std::io::Result<usize> {
     Ok(removed)
 }
 
-fn apply_mask<T: Copy>(list: &[T], mask: &[bool]) -> Vec<T> {
-    list.iter()
-        .enumerate()
-        .filter(|(i, _)| mask[*i])
-        .map(|(_, p)| *p)
-        .collect()
+/// Снимает дисторсию со всех видимых наблюдений, батчем по каждой камере.
+fn undistort_observations(
+    observations: &[Vec<Option<Point2<f64>>>],
+    export: &RigExtrinsicsExport,
+) -> Vec<Vec<Option<Point2<f64>>>> {
+    let num_cameras = export.cameras.len();
+    let mut result = vec![vec![None; num_cameras]; observations.len()];
+    for cam in 0..num_cameras {
+        let mut point_indices: Vec<usize> = Vec::new();
+        let mut pixels: Vec<Point2<f64>> = Vec::new();
+        for (point_idx, obs) in observations.iter().enumerate() {
+            if let Some(point) = obs.get(cam).and_then(|p| *p) {
+                point_indices.push(point_idx);
+                pixels.push(point);
+            }
+        }
+        if pixels.is_empty() {
+            continue;
+        }
+        let undistorted = undistort_points(&pixels, &export.cameras[cam]);
+        for (&point_idx, point) in point_indices.iter().zip(undistorted.iter()) {
+            result[point_idx][cam] = Some(*point);
+        }
+    }
+    result
 }
 
 /// Гейт коридора глубин по оси камеры 0, мм (`<= 0` в поле — граница не задана).

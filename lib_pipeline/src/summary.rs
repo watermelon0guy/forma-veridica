@@ -464,7 +464,7 @@ mod tests {
             fb_over: 3,
             error_over: 4,
             partial_cameras: 1,
-            by_camera: [(6, 2), (4, 1), (0, 0), (0, 0)],
+            by_camera: vec![(6, 2), (4, 1)],
             fb_hist: [1, 2, 3, 4, 0, 0, 0],
             error_hist: [0, 0, 1, 2, 3, 4, 0],
         };
@@ -580,7 +580,7 @@ mod tests {
             ambiguous_peak: 6,
             partial_cameras: 1,
             reference_updates: 7,
-            by_camera: [(12, 9), (8, 5), (0, 0), (0, 0)],
+            by_camera: vec![(12, 9), (8, 5)],
         };
         let summary = ReconstructionSummary {
             schema_version: 1,

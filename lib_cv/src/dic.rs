@@ -390,7 +390,7 @@ impl Default for IcgnParams {
 }
 
 /// Счётчики отказов IC-GN за прогон.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct IcgnLosses {
     /// Сколько измерений сделано (трек × камера).
     pub measurements: usize,
@@ -410,8 +410,8 @@ pub struct IcgnLosses {
     pub partial_cameras: usize,
     /// Сколько раз опора менялась на прошлый кадр.
     pub reference_updates: usize,
-    /// (измерений, провалов) по камерам.
-    pub by_camera: [(usize, usize); 4],
+    /// (измерений, провалов) по камерам — динамической длины `num_cameras`.
+    pub by_camera: Vec<(usize, usize)>,
 }
 
 impl IcgnLosses {
@@ -426,6 +426,9 @@ impl IcgnLosses {
         self.ambiguous_peak += other.ambiguous_peak;
         self.partial_cameras += other.partial_cameras;
         self.reference_updates += other.reference_updates;
+        if self.by_camera.len() < other.by_camera.len() {
+            self.by_camera.resize(other.by_camera.len(), (0, 0));
+        }
         for (dst, src) in self.by_camera.iter_mut().zip(other.by_camera.iter()) {
             dst.0 += src.0;
             dst.1 += src.1;
@@ -446,7 +449,7 @@ impl IcgnLosses {
         }
     }
 
-    fn cameras_line(by_camera: &[(usize, usize); 4]) -> String {
+    fn cameras_line(by_camera: &[(usize, usize)]) -> String {
         let mut line = String::new();
         for (cam, &(measured, failed)) in by_camera.iter().enumerate() {
             if measured == 0 {
@@ -479,10 +482,10 @@ impl IcgnLosses {
 }
 
 /// Результат измерения трека на сэмпле.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct IcgnOutcome {
-    pub pos: [Point2<f64>; 2],
-    pub zncc: [f32; 2],
+    pub pos: Vec<Option<Point2<f64>>>,
+    pub zncc: Vec<Option<f32>>,
     pub ok: bool,
 }
 
@@ -495,8 +498,10 @@ struct IcgnCam {
 
 enum Slot {
     Dead,
-    InitFailed([bool; 2]),
-    Active(Box<[IcgnCam; 2]>),
+    /// Для каждой камеры: `None` — камеры не было в сиде, `Some(true)` — окно
+    /// построилось, `Some(false)` — отказ `Subset::new`.
+    InitFailed(Vec<Option<bool>>),
+    Active(Vec<Option<IcgnCam>>),
 }
 
 /// IC-GN от приближения; при неудаче — перебор целых сдвигов и повтор.
@@ -617,29 +622,56 @@ pub struct IcgnTracker {
     slots: Vec<Slot>,
 }
 
+
 impl IcgnTracker {
-    /// Окна на кадре 0 строятся параллельно по всем сидам и обеим камерам.
-    pub fn new(first_imgs: &[DicImage], seeds: &[[Point2<f64>; 2]], radius: i32) -> Self {
-        let built: Vec<[Option<Subset>; 2]> = seeds
+    /// Окна на кадре 0 строятся параллельно по всем сидам. Для каждой
+    /// камеры с `Some`-сидом строится `Subset`; трек активен, если окон
+    /// построено минимум два, иначе слот сразу `InitFailed`.
+    pub fn new(
+        first_frames: &[&DicImage],
+        seeds: &[Vec<Option<Point2<f64>>>],
+        params: &IcgnParams,
+    ) -> Self {
+        let radius = params.window_radius;
+        let num_cameras = first_frames
+            .len()
+            .max(seeds.iter().map(Vec::len).max().unwrap_or(0));
+        let built: Vec<(Vec<Option<IcgnCam>>, Vec<Option<bool>>)> = seeds
             .par_iter()
             .map(|seed| {
-                let make = |camera: usize| -> Option<Subset> {
-                    let img = first_imgs.get(camera)?;
-                    Subset::new(img, [seed[camera].x, seed[camera].y], radius)
-                };
-                let (s0, s1) = rayon::join(|| make(0), || make(1));
-                [s0, s1]
+                let mut cams: Vec<Option<IcgnCam>> = Vec::with_capacity(num_cameras);
+                let mut init_status = vec![None; num_cameras];
+                for camera in 0..num_cameras {
+                    let Some(pos) = seed.get(camera).and_then(|p| *p) else {
+                        cams.push(None);
+                        continue;
+                    };
+                    let sub = first_frames
+                        .get(camera)
+                        .and_then(|img| Subset::new(img, [pos.x, pos.y], radius));
+                    match sub {
+                        Some(sub) => {
+                            init_status[camera] = Some(true);
+                            cams.push(Some(IcgnCam::start(sub, [pos.x, pos.y])));
+                        }
+                        None => {
+                            init_status[camera] = Some(false);
+                            cams.push(None);
+                        }
+                    }
+                }
+                (cams, init_status)
             })
             .collect();
         let slots = built
             .into_iter()
-            .zip(seeds.iter())
-            .map(|([s0, s1], seed)| match (s0, s1) {
-                (Some(sub0), Some(sub1)) => Slot::Active(Box::new([
-                    IcgnCam::start(sub0, [seed[0].x, seed[0].y]),
-                    IcgnCam::start(sub1, [seed[1].x, seed[1].y]),
-                ])),
-                (s0, s1) => Slot::InitFailed([s0.is_some(), s1.is_some()]),
+            .map(|(cams, init_status)| {
+                let built_count = cams.iter().filter(|cam| cam.is_some()).count();
+                if built_count >= 2 {
+                    Slot::Active(cams)
+                } else {
+                    Slot::InitFailed(init_status)
+                }
             })
             .collect();
         Self { slots }
@@ -648,9 +680,9 @@ impl IcgnTracker {
     /// Провести все живые треки через кадр `sample_idx`.
     pub fn step(
         &mut self,
-        sample_idx: usize,
-        prev_imgs: &[DicImage],
-        curr_imgs: &[DicImage],
+        sample_idx: u64,
+        prev_imgs: &[&DicImage],
+        curr_imgs: &[&DicImage],
         params: &IcgnParams,
     ) -> (Vec<Option<IcgnOutcome>>, IcgnLosses) {
         let side = (2 * params.window_radius + 1).max(1) as usize;
@@ -685,98 +717,111 @@ impl IcgnTracker {
 
 fn step_slot(
     slot: &mut Slot,
-    sample_idx: usize,
-    prev_imgs: &[DicImage],
-    curr_imgs: &[DicImage],
+    sample_idx: u64,
+    prev_imgs: &[&DicImage],
+    curr_imgs: &[&DicImage],
     params: &IcgnParams,
     scratch: &mut Vec<f64>,
 ) -> (Option<IcgnOutcome>, IcgnLosses) {
     let mut losses = IcgnLosses::default();
     match slot {
         Slot::Dead => (None, losses),
-        Slot::InitFailed(ok) => {
-            let ok = *ok;
-            losses.measurements += 2;
-            for (camera, &built) in ok.iter().enumerate() {
-                if let Some(entry) = losses.by_camera.get_mut(camera) {
-                    entry.0 += 1;
-                }
-                if !built {
+        Slot::InitFailed(init_status) => {
+            let num_cameras = init_status.len();
+            losses.by_camera = vec![(0, 0); num_cameras];
+            let mut successes = 0usize;
+            let mut failures = 0usize;
+            for (camera, status) in init_status.iter().enumerate() {
+                let Some(built) = *status else {
+                    continue;
+                };
+                losses.measurements += 1;
+                losses.by_camera[camera].0 += 1;
+                if built {
+                    successes += 1;
+                } else {
                     losses.fail(camera, IcgnFailure::NoSubset);
+                    failures += 1;
                 }
             }
-            if ok[0] != ok[1] {
+            if failures > 0 && successes > 0 {
                 losses.partial_cameras += 1;
             }
             *slot = Slot::Dead;
             (
                 Some(IcgnOutcome {
-                    pos: [Point2::new(0.0, 0.0); 2],
-                    zncc: [0.0; 2],
+                    pos: vec![None; num_cameras],
+                    zncc: vec![None; num_cameras],
                     ok: false,
                 }),
                 losses,
             )
         }
         Slot::Active(cams) => {
-            let mut positions = [Point2::new(0.0, 0.0); 2];
-            let mut zncc = [0.0f32; 2];
+            let num_cameras = cams.len();
+            losses.by_camera = vec![(0, 0); num_cameras];
+            let mut positions: Vec<Option<Point2<f64>>> = vec![None; num_cameras];
+            let mut zncc: Vec<Option<f32>> = vec![None; num_cameras];
             let mut failed_cameras = 0usize;
-            for camera in 0..2 {
-                losses.measurements += 1;
-                if let Some(entry) = losses.by_camera.get_mut(camera) {
-                    entry.0 += 1;
-                }
-                positions[camera] = Point2::new(cams[camera].pos[0], cams[camera].pos[1]);
-                let (Some(prev), Some(cur)) =
-                    (prev_imgs.get(camera), curr_imgs.get(camera))
-                else {
-                    losses.fail(camera, IcgnFailure::NoSubset);
-                    failed_cameras += 1;
+            for camera in 0..num_cameras {
+                if cams[camera].is_none() {
+                    // Камера закрыта навсегда — не воскрешаем.
                     continue;
-                };
-                let (result, updated) =
-                    cams[camera].measure_step(sample_idx, prev, cur, params, scratch);
-                if updated {
-                    losses.reference_updates += 1;
                 }
-                match result {
-                    Ok(fit) => {
-                        positions[camera] =
-                            Point2::new(cams[camera].pos[0], cams[camera].pos[1]);
-                        zncc[camera] = fit.zncc as f32;
+                losses.measurements += 1;
+                losses.by_camera[camera].0 += 1;
+                let mut failed_here = false;
+                if let Some(cam_state) = cams[camera].as_mut() {
+                    if let (Some(prev), Some(cur)) =
+                        (prev_imgs.get(camera), curr_imgs.get(camera))
+                    {
+                        let (result, updated) = cam_state.measure_step(
+                            sample_idx as usize,
+                            prev,
+                            cur,
+                            params,
+                            scratch,
+                        );
+                        if updated {
+                            losses.reference_updates += 1;
+                        }
+                        match result {
+                            Ok(fit) => {
+                                positions[camera] =
+                                    Some(Point2::new(cam_state.pos[0], cam_state.pos[1]));
+                                zncc[camera] = Some(fit.zncc as f32);
+                            }
+                            Err(failure) => {
+                                losses.fail(camera, failure);
+                                failed_here = true;
+                            }
+                        }
+                    } else {
+                        losses.fail(camera, IcgnFailure::NoSubset);
+                        failed_here = true;
                     }
-                    Err(failure) => {
-                        losses.fail(camera, failure);
-                        failed_cameras += 1;
-                        positions[camera] =
-                            Point2::new(cams[camera].pos[0], cams[camera].pos[1]);
-                    }
+                }
+                if failed_here {
+                    cams[camera] = None;
+                    failed_cameras += 1;
                 }
             }
-            if failed_cameras > 0 {
-                if failed_cameras == 1 {
-                    losses.partial_cameras += 1;
-                }
+            let surviving = cams.iter().filter(|cam| cam.is_some()).count();
+            if failed_cameras > 0 && surviving > 0 {
+                losses.partial_cameras += 1;
+            }
+            let ok = surviving >= 2;
+            if !ok {
                 *slot = Slot::Dead;
-                (
-                    Some(IcgnOutcome {
-                        pos: positions,
-                        zncc,
-                        ok: false,
-                    }),
-                    losses,
-                )
-            } else {
-                (
-                    Some(IcgnOutcome {
-                        pos: positions,
-                        zncc,
-                        ok: true,
-                    }),
-                    losses,
-                )
             }
+            (
+                Some(IcgnOutcome {
+                    pos: positions,
+                    zncc,
+                    ok,
+                }),
+                losses,
+            )
         }
     }
 }
@@ -1064,27 +1109,34 @@ mod tests {
         });
         let first = [cam0_ref, cam1_ref];
         let second = [cam0_cur, cam1_cur];
-        let valid_pos = Point2::new(c, c);
-        let dead_pos = Point2::new(flat_center.0, flat_center.1);
-        let seeds = [[valid_pos, valid_pos], [dead_pos, dead_pos]];
-        let mut tracker = IcgnTracker::new(&first, &seeds, 12);
+        let first_refs: [&DicImage; 2] = [&first[0], &first[1]];
+        let second_refs: [&DicImage; 2] = [&second[0], &second[1]];
+        let valid_pos = Some(Point2::new(c, c));
+        let dead_pos = Some(Point2::new(flat_center.0, flat_center.1));
+        let seeds = vec![
+            vec![valid_pos, valid_pos],
+            vec![dead_pos, dead_pos],
+        ];
         let params = IcgnParams::default();
+        let mut tracker = IcgnTracker::new(&first_refs, &seeds, &params);
 
-        let (outcomes, losses) = tracker.step(1, &first, &second, &params);
-        let valid = outcomes[0].expect("валидный трек измерен");
+        let (outcomes, losses) =
+            tracker.step(1, &first_refs, &second_refs, &params);
+        let valid = outcomes[0].as_ref().expect("валидный трек измерен");
         assert!(valid.ok, "валидный трек должен выжить");
         let truth = [c + shift.0, c + shift.1];
         for camera in 0..2 {
-            let p = valid.pos[camera];
+            let p = valid.pos[camera].expect("камера измерена");
             let err = ((p.x - truth[0]).powi(2) + (p.y - truth[1]).powi(2)).sqrt();
             assert!(err < 0.05, "камера {camera}: ошибка позиции {err} px");
+            let zncc = valid.zncc[camera].expect("zncc измерен");
             assert!(
-                valid.zncc[camera] > 0.95,
+                zncc > 0.95,
                 "камера {camera}: zncc {}",
-                valid.zncc[camera]
+                zncc
             );
         }
-        let failed = outcomes[1].expect("отказ второго трека зафиксирован");
+        let failed = outcomes[1].as_ref().expect("отказ второго трека зафиксирован");
         assert!(!failed.ok, "второй трек должен закрыться");
         assert_eq!(losses.partial_cameras, 1);
         assert_eq!(losses.no_subset, 1);
@@ -1092,7 +1144,8 @@ mod tests {
         assert_eq!(losses.measurements, 4);
 
         // Слот закрыт навсегда: следующий шаг его уже не считает и не воскрешает.
-        let (next_outcomes, next_losses) = tracker.step(2, &second, &second, &params);
+        let (next_outcomes, next_losses) =
+            tracker.step(2, &second_refs, &second_refs, &params);
         assert!(
             next_outcomes[1].is_none(),
             "мёртвый слот не должен пересчитываться"
@@ -1100,16 +1153,109 @@ mod tests {
         assert_eq!(next_losses.measurements, 2);
         assert_eq!(next_losses.no_subset, 0);
         assert_eq!(next_losses.partial_cameras, 0);
-        let valid_next = next_outcomes[0].expect("валидный трек измерен и на втором шаге");
+        let valid_next = next_outcomes[0].as_ref().expect("валидный трек измерен и на втором шаге");
         assert!(valid_next.ok);
 
         // kill закрывает слот навсегда: следующий шаг его уже не измеряет.
         tracker.kill(0);
-        let (after_kill, after_kill_losses) = tracker.step(3, &second, &second, &params);
+        let (after_kill, after_kill_losses) =
+            tracker.step(3, &second_refs, &second_refs, &params);
         assert!(
             after_kill[0].is_none(),
             "убитый слот не должен измеряться"
         );
         assert_eq!(after_kill_losses.measurements, 0);
+    }
+
+    #[test]
+    fn three_camera_icgn_closes_lost_camera_forever_and_dies_below_two() {
+        let size = 200usize;
+        let c = 100.0;
+        let (angle, scale) = (2.5f64.to_radians(), 1.015);
+        let lin = Matrix3::new(
+            scale * angle.cos(),
+            -scale * angle.sin(),
+            0.0,
+            scale * angle.sin(),
+            scale * angle.cos(),
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let shift = (1.2, -0.8);
+        let inv = lin.try_inverse().unwrap();
+        let spots = [
+            speckle(1100, size as f64, 11),
+            speckle(1100, size as f64, 23),
+            speckle(1100, size as f64, 37),
+        ];
+        let affine = |spots: &[(f64, f64, f64)], x: usize, y: usize| -> f32 {
+            let (dx, dy) = (x as f64 - c - shift.0, y as f64 - c - shift.1);
+            let rx = c + inv[(0, 0)] * dx + inv[(0, 1)] * dy;
+            let ry = c + inv[(1, 0)] * dx + inv[(1, 1)] * dy;
+            render(spots, rx, ry)
+        };
+        let refs: Vec<DicImage> = spots
+            .iter()
+            .map(|s| DicImage::from_fn(size, size, |x, y| render(s, x as f64, y as f64)))
+            .collect();
+        let cur: Vec<DicImage> = spots
+            .iter()
+            .map(|s| DicImage::from_fn(size, size, |x, y| affine(s, x, y)))
+            .collect();
+        let flat = DicImage::from_fn(size, size, |_, _| 100.0);
+        let first_refs: Vec<&DicImage> = refs.iter().collect();
+        let cur_refs: Vec<&DicImage> = cur.iter().collect();
+        let seeds = vec![vec![Some(Point2::new(c, c)); 3]];
+        let params = IcgnParams::default();
+        let mut tracker = IcgnTracker::new(&first_refs, &seeds, &params);
+
+        // Шаг 1: все три камеры видят точку.
+        let (outcomes, _) = tracker.step(1, &first_refs, &cur_refs, &params);
+        let first = outcomes[0].as_ref().expect("трек измерен");
+        assert!(first.ok);
+        for camera in 0..3 {
+            assert!(first.pos[camera].is_some(), "камера {camera}");
+            assert!(first.zncc[camera].is_some(), "zncc камеры {camera}");
+        }
+
+        // Шаг 2: камера 2 проваливается (плоский кадр), трек жив на (0, 1).
+        let step2_curr: Vec<&DicImage> = vec![&cur[0], &cur[1], &flat];
+        let (outcomes, losses2) = tracker.step(2, &cur_refs, &step2_curr, &params);
+        let second = outcomes[0].as_ref().expect("трек измерен");
+        assert!(second.ok, "трек должен выжить на двух камерах");
+        assert!(second.pos[0].is_some());
+        assert!(second.pos[1].is_some());
+        assert_eq!(second.pos[2], None);
+        assert_eq!(second.zncc[2], None);
+        assert_eq!(losses2.by_camera.len(), 3);
+        assert_eq!(losses2.by_camera[2].1, 1);
+        assert_eq!(losses2.partial_cameras, 1);
+
+        // Шаг 3: изображение камеры 2 восстановлено, но она не воскресает.
+        let (outcomes, losses3) = tracker.step(3, &step2_curr, &cur_refs, &params);
+        let third = outcomes[0].as_ref().expect("трек измерен");
+        assert!(third.ok);
+        assert_eq!(third.pos[2], None);
+        assert_eq!(third.zncc[2], None);
+        assert_eq!(losses3.measurements, 2, "камера 2 больше не измеряется");
+        assert_eq!(losses3.by_camera[2].0, 0);
+        assert_eq!(losses3.partial_cameras, 0);
+
+        // Шаг 4: провал камеры 1 — остаётся одна камера, трек мёртв.
+        let step4_curr: Vec<&DicImage> = vec![&cur[0], &flat, &cur[2]];
+        let (outcomes, losses4) = tracker.step(4, &cur_refs, &step4_curr, &params);
+        let fourth = outcomes[0].as_ref().expect("отказ трека зафиксирован");
+        assert!(!fourth.ok);
+        assert!(fourth.pos[0].is_some());
+        assert_eq!(fourth.pos[1], None);
+        assert_eq!(fourth.pos[2], None);
+        assert_eq!(losses4.partial_cameras, 1);
+
+        // Мёртвый слот на следующем шаге не измеряется.
+        let (next_outcomes, next_losses) = tracker.step(5, &cur_refs, &cur_refs, &params);
+        assert!(next_outcomes[0].is_none());
+        assert_eq!(next_losses.measurements, 0);
     }
 }
