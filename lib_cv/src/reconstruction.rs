@@ -102,6 +102,16 @@ pub fn filter_matches_by_epipolar(
     export: &RigExtrinsicsExport,
     threshold_px: f64,
 ) -> (Vec<Vec<Point2<f64>>>, Vec<usize>) {
+    let (filtered, good_indices, _) =
+        filter_matches_by_epipolar_with_residuals(points_2d, export, threshold_px);
+    (filtered, good_indices)
+}
+
+/// Сырые эпиполярные невязки всех пар до гейта (для метрик §0).
+pub fn compute_epipolar_residuals(
+    points_2d: &[Vec<Point2<f64>>],
+    export: &RigExtrinsicsExport,
+) -> Vec<f64> {
     assert_eq!(
         points_2d.len(),
         2,
@@ -115,10 +125,21 @@ pub fn filter_matches_by_epipolar(
 
     let f = compute_fundamental_matrix(export);
     let num_points = points_2d[0].len();
+    (0..num_points)
+        .map(|i| epipolar_distance(&f, &points_2d[0][i], &points_2d[1][i]))
+        .collect()
+}
 
+/// Фильтрация по эпиполярному гейту с возвратом сырых невязок до гейта.
+pub fn filter_matches_by_epipolar_with_residuals(
+    points_2d: &[Vec<Point2<f64>>],
+    export: &RigExtrinsicsExport,
+    threshold_px: f64,
+) -> (Vec<Vec<Point2<f64>>>, Vec<usize>, Vec<f64>) {
+    let residuals = compute_epipolar_residuals(points_2d, export);
+    let num_points = residuals.len();
     let mut good_indices: Vec<usize> = Vec::new();
-    for i in 0..num_points {
-        let d = epipolar_distance(&f, &points_2d[0][i], &points_2d[1][i]);
+    for (i, &d) in residuals.iter().enumerate() {
         if d < threshold_px {
             good_indices.push(i);
         }
@@ -136,7 +157,7 @@ pub fn filter_matches_by_epipolar(
         .map(|cam_points| good_indices.iter().map(|&i| cam_points[i]).collect())
         .collect();
 
-    (filtered, good_indices)
+    (filtered, good_indices, residuals)
 }
 
 /// Убирает дисторсию: пиксельные координаты → неискажённые пиксельные.
@@ -1242,5 +1263,29 @@ per_cam_reproj_errors: [0.0, 0.0]
         assert_eq!(mask, vec![true, false, false]);
         // Единственная выжившая — первая: порядок «облако ↔ маска» не поехал
         assert!((points[0].p.z - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn epipolar_filter_with_residuals_returns_raw_distances_before_gate() {
+        let export = synthetic_export(0.5);
+        // Пара на эпиполярной линии (d ≈ 0) и пара со сдвигом 25 px по вертикали.
+        let p0 = pixel(0.0, 0.0, 2.0);
+        let p1_good = pixel(-0.5, 0.0, 2.0);
+        let p1_bad = Point2::new(p1_good.x, p1_good.y + 25.0);
+        let points_2d = vec![vec![p0, p0], vec![p1_good, p1_bad]];
+
+        let (filtered, keep, residuals) =
+            filter_matches_by_epipolar_with_residuals(&points_2d, &export, 15.0);
+
+        assert_eq!(keep, vec![0]);
+        assert_eq!(filtered[0], vec![p0]);
+        assert_eq!(filtered[1], vec![p1_good]);
+        assert_eq!(residuals.len(), 2, "невязки должны быть по всем парам");
+        assert!(residuals[0].abs() < 1e-9, "невязка {0}", residuals[0]);
+        assert!(
+            (residuals[1] - 25.0).abs() < 1e-6,
+            "невязка {0}",
+            residuals[1]
+        );
     }
 }

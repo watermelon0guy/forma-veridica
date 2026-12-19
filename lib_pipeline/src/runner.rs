@@ -2,20 +2,25 @@ use lib_cv::calibration::{
     calibrate_camera, calibrate_multiple_with_inrinsics, record_calibration_sample,
 };
 use lib_cv::reconstruction::{
-    MatchOptions, PointCloud, add_color_to_point_cloud, filter_matches_by_epipolar,
-    filter_point_cloud_by_confidence, gather_points_2d_from_matches,
-    match_with_epipolar_constraint, min_visible_match_set, save_point_cloud,
-    triangulate_points_multiple, undistort_points,
+    MatchOptions, PointCloud, add_color_to_point_cloud, compute_epipolar_residuals,
+    filter_matches_by_epipolar_with_residuals, filter_point_cloud_by_confidence,
+    gather_points_2d_from_matches, match_with_epipolar_constraint, min_visible_match_set,
+    save_point_cloud, triangulate_points_multiple, undistort_points,
 };
-use lib_cv::tracking::{Track, TrackLosses, TrackTable, build_pyramids, track_from_anchor};
+use lib_cv::tracking::{Track, TrackLosses, TrackTableWriter, build_pyramids, track_from_anchor};
 use lib_cv::video::{Advance, VideoError, VideoPlayer};
 use log::{debug, info, warn};
-use nalgebra::Point2;
+use nalgebra::{Point2, Point3};
+use std::collections::HashMap;
 use std::path::Path;
 use vision_calibration::core::{CorrespondenceView, NoMeta, RigView};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
 use crate::config::{CalibrationConfig, ReconstructionConfig};
+use crate::summary::{
+    LossSummary, PerSampleSummary, Quantiles, ReconstructionSummary, StepLosses,
+    build_track_lifetimes,
+};
 
 /// План выборки: ось времени строится по **фактическим** кадрам опорной камеры.
 ///
@@ -471,8 +476,22 @@ pub fn run_reconstruction(
         undistorted.push(undist);
     }
 
-    let (points_3d, binary_mask) =
+    let (mut points_3d, binary_mask) =
         triangulate_points_multiple(&undistorted, &calibration_data).map_err(|e| e.to_string())?;
+
+    // Сид i кадра 0 — это трек с id == i, поэтому id проставляем ДО фильтров
+    // облака: иначе связь PLY-вершины с треком потеряется.
+    let mut point_idx = 0usize;
+    for (seed_idx, &ok) in binary_mask.iter().enumerate() {
+        if ok {
+            points_3d[point_idx].track_id = Some(seed_idx);
+            point_idx += 1;
+        }
+    }
+    debug_assert_eq!(point_idx, points_3d.len());
+
+    // Сырая эпиполярная невязка сидов до гейта — метрика точности §0.
+    let residuals0 = compute_epipolar_residuals(&undistorted, calibration_data);
 
     let current_frame: usize = 0;
     let mut cloud = PointCloud {
@@ -509,13 +528,24 @@ pub fn run_reconstruction(
             config.output_dir.display()
         );
     }
-    save_point_cloud(
-        &cloud,
-        &config
-            .output_dir
-            .join(format!("frame_{current_frame:04}.ply")),
-    )
-    .map_err(|e| e.to_string())?;
+
+    // Старая сводка не должна пережить падение нового прогона.
+    let summary_path = config.output_dir.join("summary.yaml");
+    match std::fs::remove_file(&summary_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Не удалось удалить старую сводку метрик {}: {e}",
+                summary_path.display()
+            ));
+        }
+    }
+
+    // N18: таблица треков пишется потоково, чтобы пережить сбой на любом шаге.
+    let mut table_writer = TrackTableWriter::create(&config.output_dir.join("tracks.csv"))
+        .map_err(|e| format!("Не удалось создать таблицу треков: {e}"))?;
+    let mut table_rows = 0usize;
 
     // --- Якорь треков: кадр 0 ---
     // Трекинг идёт от якоря с предсказанием, а не цепочкой «кадр→кадр»:
@@ -533,12 +563,64 @@ pub fn run_reconstruction(
         .map(|(i, (p0, p1))| Track::new(i as u64, [*p0, *p1]))
         .collect();
     info!("Сидов на якоре: {}", tracks.len());
-    let mut table = TrackTable::new();
+
+    // Строки сэмпла 0 — до записи PLY: таблица важнее производного облака (N18).
+    for track in &tracks {
+        table_writer
+            .write_row(track, 0, Some(first_pts_micros))
+            .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?;
+        table_rows += 1;
+    }
+    table_writer
+        .flush()
+        .map_err(|e| format!("Не удалось сбросить таблицу треков на диск: {e}"))?;
+
+    // Счётчики жизни стартовых треков и связь PLY-вершин с треками.
+    let mut track_live_samples: Vec<u64> = vec![1; tracks.len()];
+    let mut track_last_pts: Vec<Option<i64>> = vec![Some(first_pts_micros); tracks.len()];
+    let mut prev_ply_3d: HashMap<u64, Point3<f64>> = cloud
+        .points
+        .iter()
+        .filter_map(|pt| pt.track_id.map(|id| (id as u64, pt.p)))
+        .collect();
+
     // Копилка причин отказа LK: без неё «трек пропал» — это факт без причины.
     let mut total_losses = TrackLosses::default();
-    for track in &tracks {
-        table.push(track, 0, Some(first_pts_micros));
+    let mut per_sample: Vec<PerSampleSummary> = Vec::new();
+    let mut all_raw_epipolar: Vec<f32> = residuals0.iter().map(|&v| v as f32).collect();
+    let mut all_step_dx: Vec<f32> = Vec::new();
+    let mut all_ply_points: Vec<f32> = Vec::new();
+    let mut all_ply_to_live_ratio: Vec<f32> = Vec::new();
+    let mut last_pts_micros: Option<i64> = Some(first_pts_micros);
+
+    let live_count0 = tracks.len();
+    let ply_points0 = cloud.points.len();
+    let ratio0 = ply_to_live_ratio(ply_points0, live_count0);
+    let q0 = Quantiles::from_f64(&residuals0);
+    all_ply_points.push(ply_points0 as f32);
+    if live_count0 > 0 {
+        all_ply_to_live_ratio.push(ratio0 as f32);
     }
+    per_sample.push(PerSampleSummary {
+        sample: 0,
+        pts_micros: Some(first_pts_micros),
+        live_tracks: live_count0,
+        ply_points: ply_points0,
+        ply_to_live_ratio: ratio0,
+        raw_epipolar_median_px: q0.as_ref().map(|q| q.median),
+        raw_epipolar_p95_px: q0.as_ref().map(|q| q.p95),
+        step_dx_median_mm: None,
+        step_dx_p90_mm: None,
+        losses: None,
+    });
+
+    save_point_cloud(
+        &cloud,
+        &config
+            .output_dir
+            .join(format!("frame_{current_frame:04}.ply")),
+    )
+    .map_err(|e| e.to_string())?;
 
     let mut frame_idx: usize = 1;
     let mut empty_frames: usize = 0;
@@ -613,11 +695,31 @@ pub fn run_reconstruction(
             }
         }
 
+        // Длина жизни в сэмплах и последний живой PTS — для метрик §0.
+        for (idx, track) in tracks.iter().enumerate() {
+            if track.state.is_live() {
+                track_live_samples[idx] += 1;
+                track_last_pts[idx] = Some(pts_micros);
+            }
+        }
+
         // Следующий шаг идёт уже от этого кадра.
         anchor_pyramids = curr_pyramids;
 
         // Облако строится из живых треков: тождество точки важнее их числа.
         let live: Vec<&Track> = tracks.iter().filter(|t| t.state.is_live()).collect();
+        // N18: строки живых треков пишем и сбрасываем на диск ДО триангуляции
+        // и save_point_cloud — сбой ниже не должен терять таблицу.
+        for track in &live {
+            table_writer
+                .write_row(track, frame_idx as u64, Some(pts_micros))
+                .map_err(|e| format!("Не удалось записать строку таблицы треков: {e}"))?;
+            table_rows += 1;
+        }
+        table_writer
+            .flush()
+            .map_err(|e| format!("Не удалось сбросить таблицу треков на диск: {e}"))?;
+
         let raw: Vec<Vec<Point2<f64>>> = (0..num_cameras)
             .map(|cam| live.iter().map(|t| t.current[cam]).collect())
             .collect();
@@ -627,7 +729,7 @@ pub fn run_reconstruction(
 
         // Эпиполярный гейт остаётся: LK может уехать вдоль линии, и без него
         // в облако попадают точки, которых нет в этой паре.
-        let (undistorted_ok, keep) = filter_matches_by_epipolar(
+        let (undistorted_ok, keep, raw_residuals) = filter_matches_by_epipolar_with_residuals(
             &undistorted,
             calibration_data,
             config.params.epipolar_threshold_px,
@@ -636,8 +738,25 @@ pub fn run_reconstruction(
             .map(|cam| keep.iter().map(|&i| raw[cam][i]).collect())
             .collect();
 
-        let (points_3d, binary_mask) = triangulate_points_multiple(&undistorted_ok, &calibration_data)
-            .map_err(|e| e.to_string())?;
+        let (mut points_3d, binary_mask) =
+            triangulate_points_multiple(&undistorted_ok, &calibration_data)
+                .map_err(|e| e.to_string())?;
+
+        // Вершина облака соответствует живому треку из `keep`; id проставляем
+        // ДО фильтров, чтобы `step_dx` и PLY связывались с треком.
+        debug_assert_eq!(
+            binary_mask.iter().filter(|&&ok| ok).count(),
+            points_3d.len()
+        );
+        let mut point_idx = 0usize;
+        for (&keep_idx, &ok) in keep.iter().zip(binary_mask.iter()) {
+            if ok {
+                let track_id = live[keep_idx].id;
+                points_3d[point_idx].track_id = Some(track_id as usize);
+                point_idx += 1;
+            }
+        }
+        debug_assert_eq!(point_idx, points_3d.len());
 
         let mut cloud = PointCloud {
             points: points_3d,
@@ -668,13 +787,46 @@ pub fn run_reconstruction(
             empty_frames += 1;
         }
 
-        // Строка таблицы = измерение. Потерянная точка своего измерения не
-        // имеет, поэтому в таблицу попадают только живые треки.
-        for track in &tracks {
-            if track.state.is_live() {
-                table.push(track, frame_idx as u64, Some(pts_micros));
+        // §0: |ΔX| по вершинам, попавшим в PLY на обоих соседних сэмплах.
+        let mut step_dx: Vec<f64> = Vec::new();
+        let mut curr_ply_3d: HashMap<u64, Point3<f64>> = HashMap::new();
+        for pt in &cloud.points {
+            let Some(track_id) = pt.track_id else {
+                continue;
+            };
+            let track_id = track_id as u64;
+            if let Some(prev) = prev_ply_3d.get(&track_id) {
+                step_dx.push((pt.p - prev).norm());
             }
+            curr_ply_3d.insert(track_id, pt.p);
         }
+        prev_ply_3d = curr_ply_3d;
+
+        all_raw_epipolar.extend(raw_residuals.iter().map(|&v| v as f32));
+        all_step_dx.extend(step_dx.iter().map(|&v| v as f32));
+
+        let live_count = live.len();
+        let ply_points = cloud.points.len();
+        let ply_ratio = ply_to_live_ratio(ply_points, live_count);
+        all_ply_points.push(ply_points as f32);
+        if live_count > 0 {
+            all_ply_to_live_ratio.push(ply_ratio as f32);
+        }
+        let raw_q = Quantiles::from_f64(&raw_residuals);
+        let dx_q = Quantiles::from_f64(&step_dx);
+        per_sample.push(PerSampleSummary {
+            sample: frame_idx as u64,
+            pts_micros: Some(pts_micros),
+            live_tracks: live_count,
+            ply_points,
+            ply_to_live_ratio: ply_ratio,
+            raw_epipolar_median_px: raw_q.as_ref().map(|q| q.median),
+            raw_epipolar_p95_px: raw_q.as_ref().map(|q| q.p95),
+            step_dx_median_mm: dx_q.as_ref().map(|q| q.median),
+            step_dx_p90_mm: dx_q.as_ref().map(|q| q.p90),
+            losses: Some(StepLosses::from_track_losses(&losses)),
+        });
+        last_pts_micros = Some(pts_micros);
 
         debug!(
             "сэмпл {frame_idx}: живых {}, мёртвых {}; {}",
@@ -698,19 +850,66 @@ pub fn run_reconstruction(
         }
     }
     log_skew_stats(&mut skews);
+    table_writer
+        .flush()
+        .map_err(|e| format!("Не удалось сбросить таблицу треков на диск: {e}"))?;
+
+    let alive = tracks.iter().filter(|t| t.state.is_live()).count();
+    let duration_sec = match last_pts_micros {
+        Some(last) if last >= first_pts_micros => Some((last - first_pts_micros) as f64 / 1e6),
+        _ => None,
+    };
+    let (track_length_samples, track_length_sec) = build_track_lifetimes(
+        &track_live_samples,
+        Some(first_pts_micros),
+        &track_last_pts,
+    );
+    let summary = ReconstructionSummary {
+        schema_version: 1,
+        samples_processed: frame_idx as u64,
+        samples_skipped_gap: skipped_gap as u64,
+        empty_clouds: empty_frames as u64,
+        duration_sec,
+        initial_seeds: tracks.len(),
+        final_live_tracks: alive,
+        track_length_samples,
+        track_length_sec,
+        ply_points_per_sample: Quantiles::from_f32(&all_ply_points),
+        ply_to_live_ratio: Quantiles::from_f32(&all_ply_to_live_ratio),
+        step_displacement_mm: Quantiles::from_f32(&all_step_dx),
+        raw_epipolar_px: Quantiles::from_f32(&all_raw_epipolar),
+        losses_total: LossSummary::from_track_losses(&total_losses, num_cameras),
+        per_sample,
+    };
+    summary
+        .save_to_yaml(&summary_path)
+        .map_err(|e| format!("Не удалось записать сводку метрик: {e}"))?;
+
+    info!(
+        "Сводка §0: длина треков p50/p90 = {} / {} сэмплов ({} / {} с); \
+         PLY p50 = {}; PLY/live p50 = {}; |ΔX| p50/p90 = {} / {} мм; \
+         сырая эпиполярка p50/p95 = {} / {} px; сводка: {}",
+        fmt_metric(&summary.track_length_samples, |q| q.median),
+        fmt_metric(&summary.track_length_samples, |q| q.p90),
+        fmt_metric(&summary.track_length_sec, |q| q.median),
+        fmt_metric(&summary.track_length_sec, |q| q.p90),
+        fmt_metric(&summary.ply_points_per_sample, |q| q.median),
+        fmt_metric(&summary.ply_to_live_ratio, |q| q.median),
+        fmt_metric(&summary.step_displacement_mm, |q| q.median),
+        fmt_metric(&summary.step_displacement_mm, |q| q.p90),
+        fmt_metric(&summary.raw_epipolar_px, |q| q.median),
+        fmt_metric(&summary.raw_epipolar_px, |q| q.p95),
+        summary_path.display(),
+    );
 
     info!("Причины потерь треков: {}", total_losses.summary());
-    let alive = tracks.iter().filter(|t| t.state.is_live()).count();
     info!(
         "Треки: всего {}, живых {}, мёртвых {}; строк в таблице {}",
         tracks.len(),
         alive,
         tracks.len() - alive,
-        table.len()
+        table_rows
     );
-    table
-        .write_to(&config.output_dir.join("tracks.csv"))
-        .map_err(|e| format!("Не удалось записать таблицу треков: {e}"))?;
     if frame_idx <= 1 && skipped_gap > 0 {
         return Err(format!(
             "Ни одного общего сэмпла: все {skipped_gap} целей попали в разрывы времени (N9)"
@@ -798,6 +997,22 @@ fn apply_mask<T: Copy>(list: &[T], mask: &[bool]) -> Vec<T> {
         .filter(|(i, _)| mask[*i])
         .map(|(_, p)| *p)
         .collect()
+}
+
+/// Отношение числа вершин PLY к числу живых треков (`0.0`, если треков нет).
+fn ply_to_live_ratio(ply_points: usize, live_tracks: usize) -> f64 {
+    if live_tracks == 0 {
+        0.0
+    } else {
+        ply_points as f64 / live_tracks as f64
+    }
+}
+
+/// Значение метрики для info-строки; `"n/a"`, если данных не было.
+fn fmt_metric(q: &Option<Quantiles>, pick: impl Fn(&Quantiles) -> f64) -> String {
+    q.as_ref()
+        .map(|q| format!("{:.3}", pick(q)))
+        .unwrap_or_else(|| "n/a".to_string())
 }
 
 #[cfg(test)]

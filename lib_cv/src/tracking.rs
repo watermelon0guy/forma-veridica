@@ -13,6 +13,7 @@
 //! провал измерения закрывает трек навсегда.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 
 use nalgebra::Point2;
 use optical_flow_lk::{TrackParams, TrackStatus, build_pyramid, calc_optical_flow_ex};
@@ -351,6 +352,64 @@ pub struct TrackTable {
     rows: Vec<String>,
 }
 
+/// Форматирование одной строки `tracks.csv`. Одна функция на оба писателя,
+/// чтобы потоковый и буферный варианты не разъехались по формату.
+fn format_track_row(track: &Track, sample: u64, pts_micros: Option<i64>) -> String {
+    let mut row = String::with_capacity(160);
+    let _ = writeln!(
+        row,
+        "{},{},{},{:.3},{:.3},{:.3},{:.3},{:?},{:.3},{:.3},{:.3},{:.3}",
+        track.id,
+        sample,
+        pts_micros.unwrap_or(-1),
+        track.current[0].x,
+        track.current[0].y,
+        track.current[1].x,
+        track.current[1].y,
+        track.state,
+        track.fb_px[0],
+        track.fb_px[1],
+        track.lk_error[0],
+        track.lk_error[1],
+    );
+    row
+}
+
+/// Потоковый писатель таблицы треков (N18).
+///
+/// В отличие от `TrackTable`, строки сразу уходят в файл: сбой на любом
+/// следующем шаге прогона не теряет уже измеренные треки.
+pub struct TrackTableWriter {
+    writer: std::io::BufWriter<std::fs::File>,
+}
+
+impl TrackTableWriter {
+    /// Создать/усечь файл, записать заголовок и сбросить его на диск.
+    pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        writer.write_all(TrackTable::header().as_bytes())?;
+        writer.flush()?;
+        Ok(Self { writer })
+    }
+
+    /// Записать строку измерения трека.
+    pub fn write_row(
+        &mut self,
+        track: &Track,
+        sample: u64,
+        pts_micros: Option<i64>,
+    ) -> std::io::Result<()> {
+        self.writer
+            .write_all(format_track_row(track, sample, pts_micros).as_bytes())
+    }
+
+    /// Сбросить буфер на диск.
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 impl Default for TrackTable {
     fn default() -> Self {
         Self::new()
@@ -365,24 +424,7 @@ impl TrackTable {
     }
 
     pub fn push(&mut self, track: &Track, sample: u64, pts_micros: Option<i64>) {
-        let mut row = String::with_capacity(160);
-        let _ = write!(
-            row,
-            "{},{},{},{:.3},{:.3},{:.3},{:.3},{:?},{:.3},{:.3},{:.3},{:.3}\n",
-            track.id,
-            sample,
-            pts_micros.unwrap_or(-1),
-            track.current[0].x,
-            track.current[0].y,
-            track.current[1].x,
-            track.current[1].y,
-            track.state,
-            track.fb_px[0],
-            track.fb_px[1],
-            track.lk_error[0],
-            track.lk_error[1],
-        );
-        self.rows.push(row);
+        self.rows.push(format_track_row(track, sample, pts_micros));
     }
 
     pub fn header() -> &'static str {
@@ -509,6 +551,55 @@ mod tests {
         assert_eq!(lines.len(), 3, "заголовок и две строки");
         assert!(lines[0].starts_with("track_id,sample,pts_micros"));
         assert!(lines[1].starts_with("42,0,0,10.000,20.000,30.000,40.000"));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn table_writer_matches_in_memory_table_and_survives_early_stop() {
+        let dir = std::env::temp_dir().join(format!(
+            "fv_track_writer_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let stream_path = dir.join("stream.csv");
+        let table_path = dir.join("table.csv");
+
+        let mut live = Track::new(7, [point(10.0, 20.0), point(30.0, 40.0)]);
+        live.accept(
+            [point(10.5, 20.5), point(30.5, 40.5)],
+            [0.1, 0.2],
+            [1.0, 2.0],
+        );
+        let mut dead = Track::new(8, [point(50.0, 60.0), point(70.0, 80.0)]);
+        dead.reject();
+
+        let rows: [(&Track, u64, Option<i64>); 3] = [
+            (&live, 0, Some(1_000)),
+            (&dead, 0, Some(1_000)),
+            (&live, 1, Some(2_000)),
+        ];
+        let mut table = TrackTable::new();
+        let mut writer = TrackTableWriter::create(&stream_path).expect("create writer");
+        for (track, sample, pts_micros) in rows {
+            table.push(track, sample, pts_micros);
+            writer
+                .write_row(track, sample, pts_micros)
+                .expect("write row");
+        }
+        writer.flush().expect("flush");
+
+        // N18: строки сэмплов 0 и 1 уже на диске, хотя писатель ещё жив.
+        let streamed = std::fs::read_to_string(&stream_path).expect("read stream");
+        assert!(streamed.contains("7,0,1000,"));
+        assert!(streamed.contains("7,1,2000,"));
+        assert!(streamed.contains("8,0,1000,"));
+
+        table.write_to(&table_path).expect("write table");
+        let in_memory = std::fs::read_to_string(&table_path).expect("read table");
+        assert_eq!(streamed, in_memory, "формат потокового писателя изменился");
+        assert!(streamed.starts_with(TrackTable::header()));
+
+        drop(writer);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }
