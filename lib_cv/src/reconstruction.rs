@@ -11,7 +11,10 @@ pub struct PointContainer {
     pub p: Point3<f64>,
     pub color: Option<(u8, u8, u8)>, // RGB цвет точки
     pub track_id: Option<usize>,     // ID для отслеживания точки во времени
-    pub confidence: f32,             // Уверенность в позиции точки
+    /// Уверенность в 3D-положении ∈ (0, 1] из ковариации триангуляции `H⁻¹` и невязки (13.3).
+    pub confidence: f32,
+    /// Физическая 1σ неопределённость 3D-положения по худшей оси (обычно глубина), мм (13.3).
+    pub sigma_3d_mm: Option<f32>,
 }
 
 impl PointContainer {
@@ -21,7 +24,13 @@ impl PointContainer {
             color: None,
             track_id: None,
             confidence,
+            sigma_3d_mm: None,
         }
+    }
+
+    pub fn with_uncertainty(mut self, sigma_3d_mm: Option<f32>) -> Self {
+        self.sigma_3d_mm = sigma_3d_mm;
+        self
     }
 }
 
@@ -297,9 +306,78 @@ pub fn triangulate_points_multiple(
     Ok((points_3d, binary_mask))
 }
 
-/// Порог reprojection error для confidence (пиксели).
-/// Точки с ошибкой выше этого получают confidence = 0.
-const REPROJ_THRESHOLD_PX: f64 = 5.0;
+/// Нижний пол шума 2D-измерения в пикселях для оценки 3D-ковариации (13.3):
+/// даже при случайно нулевой невязке точка с малым параллаксом имеет конечную
+/// субпиксельную ошибку детектора и большую неопределённость по глубине.
+const SIGMA_PX_FLOOR: f64 = 0.25;
+
+/// Масштаб перевода нормированной 3D-неопределённости (в долях локального
+/// проекционного размера пикселя) в `confidence = 1 / (1 + err / SCALE)`:
+/// `confidence = 0.5` при 1σ 3D-ошибке, равной 5 локальным «пикселям в мм».
+const UNCERTAINTY_HALF_CONF_FOOTPRINTS: f64 = 5.0;
+
+/// Вычисляет 1σ неопределённость 3D-положения по худшей оси `σ_3d` (в единицах
+/// сцены / мм) и масштабно-инвариантный `confidence ∈ [0, 1]` (13.3).
+///
+/// Из точной информационной матрицы Гаусса–Ньютона `H = Σ J_i^T J_i` в точке `x`
+/// ковариация положения равна `Cov(X) = σ_px² · H⁻¹`, откуда 1σ по худшей оси
+/// (обычно вдоль лучей взгляда) — `σ_3d = σ_px / √λ_min(H)`.
+/// Для `confidence` делим `σ_3d` на средний размер пикселя в мм на глубине точки
+/// (`mean(Z_i / f_i)`), поэтому порог `min_confidence` работает одинаково и на
+/// микросцене (`exp_5`, 0.034 мм/px), и на крупном стенде (`exp_2`, 0.17 мм/px).
+fn position_uncertainty_and_confidence(
+    x: &Vector3<f64>,
+    projections: &[Matrix3x4<f64>],
+    focal_lengths: &[f64],
+    rms_reproj_px: f64,
+) -> (Option<f32>, f32) {
+    let mut h = Matrix3::<f64>::zeros();
+    let mut footprint_sum = 0.0f64;
+    let mut valid_cams = 0usize;
+
+    for (p, &f) in projections.iter().zip(focal_lengths.iter()) {
+        let qx = p[(0, 0)] * x.x + p[(0, 1)] * x.y + p[(0, 2)] * x.z + p[(0, 3)];
+        let qy = p[(1, 0)] * x.x + p[(1, 1)] * x.y + p[(1, 2)] * x.z + p[(1, 3)];
+        let qz = p[(2, 0)] * x.x + p[(2, 1)] * x.y + p[(2, 2)] * x.z + p[(2, 3)];
+        if !qz.is_finite() || qz <= 1e-12 {
+            return (None, 0.0);
+        }
+        let inv_z = 1.0 / qz;
+        let inv_z2 = inv_z * inv_z;
+        let ju = Vector3::new(
+            (p[(0, 0)] * qz - qx * p[(2, 0)]) * inv_z2,
+            (p[(0, 1)] * qz - qx * p[(2, 1)]) * inv_z2,
+            (p[(0, 2)] * qz - qx * p[(2, 2)]) * inv_z2,
+        );
+        let jv = Vector3::new(
+            (p[(1, 0)] * qz - qy * p[(2, 0)]) * inv_z2,
+            (p[(1, 1)] * qz - qy * p[(2, 1)]) * inv_z2,
+            (p[(1, 2)] * qz - qy * p[(2, 2)]) * inv_z2,
+        );
+        h += ju * ju.transpose() + jv * jv.transpose();
+        if f.is_finite() && f > 1e-9 {
+            footprint_sum += qz / f;
+            valid_cams += 1;
+        }
+    }
+
+    let eig = h.symmetric_eigen();
+    let lambda_min = eig.eigenvalues.min();
+    if !lambda_min.is_finite() || lambda_min <= 1e-18 || valid_cams == 0 {
+        return (None, 0.0);
+    }
+
+    let sigma_px = rms_reproj_px.hypot(SIGMA_PX_FLOOR);
+    let sigma_3d = sigma_px / lambda_min.sqrt();
+    if !sigma_3d.is_finite() {
+        return (None, 0.0);
+    }
+
+    let footprint = (footprint_sum / valid_cams as f64).max(1e-12);
+    let norm_err = sigma_3d / footprint;
+    let confidence = (1.0 / (1.0 + norm_err / UNCERTAINTY_HALF_CONF_FOOTPRINTS)) as f32;
+    (Some(sigma_3d as f32), confidence.clamp(0.0, 1.0))
+}
 
 // ХАРДКОД (13.2): порог угла триангуляции в градусах; по плану переедет в конфиг.
 // Для рига exp_2 (встречные камеры, B≈1.4 м, узкий FOV) честные точки имеют
@@ -505,6 +583,11 @@ fn triangulate_points(
             )
         })
         .collect();
+    let focal_lengths: Vec<f64> = camera_params
+        .cameras
+        .iter()
+        .map(|cam| 0.5 * (cam.intrinsics.fx.abs() + cam.intrinsics.fy.abs()))
+        .collect();
     let mut obs_buf: Vec<Point2<f64>> = vec![Point2::origin(); num_cameras];
 
     for pt_i in 0..num_points {
@@ -557,8 +640,8 @@ fn triangulate_points(
         let x_ref = refine_triangulated_point(x_init, projection_matrices, &obs_buf, scale);
         let (x, y, z) = (x_ref.x, x_ref.y, x_ref.z);
 
-        // Reprojection error -> confidence
-        let mut total_error = 0.0f64;
+        // Reprojection error + 3D covariance uncertainty -> confidence (13.3)
+        let mut total_error_sq = 0.0f64;
         let mut behind = false;
         for cam_i in 0..num_cameras {
             let p = &projection_matrices[cam_i];
@@ -577,9 +660,9 @@ fn triangulate_points(
                 break;
             }
 
-            let err =
-                ((proj_x / proj_w - orig.x).powi(2) + (proj_y / proj_w - orig.y).powi(2)).sqrt();
-            total_error += err;
+            let du = proj_x / proj_w - orig.x;
+            let dv = proj_y / proj_w - orig.y;
+            total_error_sq += du * du + dv * dv;
         }
 
         if behind {
@@ -594,17 +677,24 @@ fn triangulate_points(
             continue;
         }
 
-        let avg_error = total_error / num_cameras as f64;
-        let confidence = (1.0 - (avg_error / REPROJ_THRESHOLD_PX).min(1.0)) as f32;
+        let rms_error = (total_error_sq / (2 * num_cameras) as f64).sqrt();
+        let (sigma_3d_mm, confidence) = position_uncertainty_and_confidence(
+            &x_ref,
+            projection_matrices,
+            &focal_lengths,
+            rms_error,
+        );
 
         // Логируем первые 5 точек для диагностики
         if pt_i < 5 {
             trace!(
-                "Точка {pt_i}: 3D=({x:.2},{y:.2},{z:.2}) reproj_err={avg_error:.2}px conf={confidence:.2}"
+                "Точка {pt_i}: 3D=({x:.2},{y:.2},{z:.2}) rms={rms_error:.2}px sigma_3d={sigma_3d_mm:?}mm conf={confidence:.2}"
             );
         }
 
-        points_3d.push(PointContainer::new(Point3::new(x, y, z), confidence));
+        points_3d.push(
+            PointContainer::new(Point3::new(x, y, z), confidence).with_uncertainty(sigma_3d_mm),
+        );
         binary_masks[pt_i] = true;
     }
 
@@ -771,6 +861,7 @@ pub fn save_point_cloud_with_pts(
     let mut out = std::io::BufWriter::new(file);
 
     let has_color = cloud.points.iter().any(|p| p.color.is_some());
+    let has_sigma_3d = cloud.points.iter().any(|p| p.sigma_3d_mm.is_some());
     let has_track_id = cloud.points.iter().any(|p| p.track_id.is_some());
 
     writeln!(out, "ply")?;
@@ -789,6 +880,9 @@ pub fn save_point_cloud_with_pts(
         writeln!(out, "property uchar blue")?;
     }
     writeln!(out, "property float confidence")?;
+    if has_sigma_3d {
+        writeln!(out, "property float sigma_3d_mm")?;
+    }
     if has_track_id {
         writeln!(out, "property uint track_id")?;
     }
@@ -801,6 +895,9 @@ pub fn save_point_cloud_with_pts(
             write!(out, " {r} {g} {b}")?;
         }
         write!(out, " {}", point.confidence)?;
+        if has_sigma_3d {
+            write!(out, " {}", point.sigma_3d_mm.unwrap_or(0.0))?;
+        }
         if has_track_id {
             write!(out, " {}", point.track_id.unwrap_or(0))?;
         }
@@ -1758,7 +1855,16 @@ per_cam_reproj_errors: [0.0, 0.0]
         assert!((points[0].p.x - 0.0).abs() < 1e-6);
         assert!((points[0].p.y - 0.0).abs() < 1e-6);
         assert!((points[0].p.z - 2.0).abs() < 1e-6);
-        assert!(points[0].confidence > 0.99);
+        assert!(
+            points[0].confidence > 0.7 && points[0].confidence <= 1.0,
+            "ожидалась высокая уверенность для 14° стерео, получено {}",
+            points[0].confidence
+        );
+        assert!(
+            points[0].sigma_3d_mm.is_some_and(|s| s > 0.0 && s < 0.02),
+            "ожидалась малая физическая σ_3d, получено {:?}",
+            points[0].sigma_3d_mm
+        );
     }
 
     #[test]
@@ -2016,7 +2122,8 @@ per_cam_reproj_errors: [0.0, 0.0]
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("frame_0007.ply");
 
-        let mut pt = PointContainer::new(Point3::new(1.5, -2.5, 145.0), 0.9);
+        let mut pt = PointContainer::new(Point3::new(1.5, -2.5, 145.0), 0.9)
+            .with_uncertainty(Some(0.025));
         pt.color = Some((10, 20, 30));
         pt.track_id = Some(42);
         let cloud = PointCloud {
@@ -2028,10 +2135,56 @@ per_cam_reproj_errors: [0.0, 0.0]
         let text = std::fs::read_to_string(&path).expect("read ply");
         assert!(text.contains("comment sample 7\n"));
         assert!(text.contains("comment pts_micros 1234567\n"));
+        assert!(text.contains("property float sigma_3d_mm\n"));
         assert!(text.contains("property uint track_id\n"));
-        assert!(text.lines().last() == Some("1.5 -2.5 145 10 20 30 0.9 42"));
+        assert!(text.lines().last() == Some("1.5 -2.5 145 10 20 30 0.9 0.025 42"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confidence_and_sigma_3d_reflect_parallax_geometry_13_3() {
+        // При одинаковой невязке репроекции точка с острым углом схождения (~5.7°)
+        // имеет в разы большую σ_3d по глубине и существенно меньший confidence,
+        // чем точка с хорошим стереоуглом (~53°).
+        let shallow = synthetic_export(10.0);
+        let wide = synthetic_export(100.0);
+
+        let p0 = pixel(0.0, 0.0, 100.0);
+        let p1_shallow = Point2::new(pixel(-10.0, 0.0, 100.0).x, pixel(-10.0, 0.0, 100.0).y + 0.5);
+        let p1_wide = Point2::new(pixel(-100.0, 0.0, 100.0).x, pixel(-100.0, 0.0, 100.0).y + 0.5);
+
+        let (pts_shallow, _) =
+            triangulate_points_multiple(&[vec![p0], vec![p1_shallow]], &shallow).unwrap();
+        let (pts_wide, _) =
+            triangulate_points_multiple(&[vec![p0], vec![p1_wide]], &wide).unwrap();
+
+        let s_shallow = pts_shallow[0].sigma_3d_mm.expect("sigma shallow");
+        let s_wide = pts_wide[0].sigma_3d_mm.expect("sigma wide");
+        assert!(
+            s_shallow > s_wide * 4.0,
+            "при малом параллаксе σ_3d должна быть кратно больше: shallow={s_shallow}, wide={s_wide}"
+        );
+        assert!(
+            pts_shallow[0].confidence < pts_wide[0].confidence - 0.2,
+            "confidence должен штрафовать острый параллакс: shallow={}, wide={}",
+            pts_shallow[0].confidence,
+            pts_wide[0].confidence
+        );
+
+        // Масштабная инвариантность confidence: умножение сцены на 10x увеличивает
+        // σ_3d ровно в 10x, а confidence остаётся тем же.
+        let wide_10x = synthetic_export(1000.0);
+        let p0_10x = pixel(0.0, 0.0, 1000.0);
+        let p1_10x = Point2::new(
+            pixel(-1000.0, 0.0, 1000.0).x,
+            pixel(-1000.0, 0.0, 1000.0).y + 0.5,
+        );
+        let (pts_10x, _) =
+            triangulate_points_multiple(&[vec![p0_10x], vec![p1_10x]], &wide_10x).unwrap();
+        let s_10x = pts_10x[0].sigma_3d_mm.expect("sigma 10x");
+        assert!(((s_10x / s_wide) - 10.0).abs() < 1e-3);
+        assert!((pts_10x[0].confidence - pts_wide[0].confidence).abs() < 1e-4);
     }
 
     #[test]

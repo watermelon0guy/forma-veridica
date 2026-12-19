@@ -352,12 +352,27 @@ pub struct TrackTable {
     rows: Vec<String>,
 }
 
-fn write_point3d_csv(row: &mut String, point_3d: Option<(Point3<f64>, f32)>) {
+/// 3D-измерение трека для таблицы `tracks.csv` (13.3).
+#[derive(Debug, Clone, Copy)]
+pub struct TrackPoint3d {
+    pub p: Point3<f64>,
+    pub confidence: f32,
+    pub sigma_3d_mm: Option<f32>,
+}
+
+fn write_point3d_csv(row: &mut String, point_3d: Option<TrackPoint3d>) {
     match point_3d {
-        Some((p, conf)) => {
-            let _ = write!(row, "{:.4},{:.4},{:.4},{:.4}", p.x, p.y, p.z, conf);
+        Some(pt) => {
+            let _ = write!(
+                row,
+                "{:.4},{:.4},{:.4},{:.4},",
+                pt.p.x, pt.p.y, pt.p.z, pt.confidence
+            );
+            if let Some(sigma) = pt.sigma_3d_mm {
+                let _ = write!(row, "{sigma:.5}");
+            }
         }
-        None => row.push_str(",,,"),
+        None => row.push_str(",,,,"),
     }
 }
 
@@ -367,7 +382,7 @@ fn format_track_row(
     track: &Track,
     sample: u64,
     pts_micros: Option<i64>,
-    point_3d: Option<(Point3<f64>, f32)>,
+    point_3d: Option<TrackPoint3d>,
 ) -> String {
     let mut row = String::with_capacity(200);
     let _ = write!(
@@ -428,7 +443,7 @@ impl TrackTableWriter {
         track: &Track,
         sample: u64,
         pts_micros: Option<i64>,
-        point_3d: Option<(Point3<f64>, f32)>,
+        point_3d: Option<TrackPoint3d>,
     ) -> std::io::Result<()> {
         self.writer
             .write_all(format_track_row(track, sample, pts_micros, point_3d).as_bytes())
@@ -440,7 +455,7 @@ impl TrackTableWriter {
         track: &Track,
         sample: u64,
         pts_micros: Option<i64>,
-        point_3d: Option<(Point3<f64>, f32)>,
+        point_3d: Option<TrackPoint3d>,
         zncc: [f32; 2],
     ) -> std::io::Result<()> {
         let mut row = String::with_capacity(180);
@@ -468,7 +483,7 @@ impl TrackTableWriter {
 }
 
 const ICGN_HEADER: &str =
-    "track_id,sample,pts_micros,u0,v0,u1,v1,state,x_mm,y_mm,z_mm,confidence,zncc0,zncc1\n";
+    "track_id,sample,pts_micros,u0,v0,u1,v1,state,x_mm,y_mm,z_mm,confidence,sigma_3d_mm,zncc0,zncc1\n";
 
 impl Default for TrackTable {
     fn default() -> Self {
@@ -492,14 +507,14 @@ impl TrackTable {
         track: &Track,
         sample: u64,
         pts_micros: Option<i64>,
-        point_3d: Option<(Point3<f64>, f32)>,
+        point_3d: Option<TrackPoint3d>,
     ) {
         self.rows
             .push(format_track_row(track, sample, pts_micros, point_3d));
     }
 
     pub fn header() -> &'static str {
-        "track_id,sample,pts_micros,u0,v0,u1,v1,state,x_mm,y_mm,z_mm,confidence,fb0,fb1,lk_err0,lk_err1\n"
+        "track_id,sample,pts_micros,u0,v0,u1,v1,state,x_mm,y_mm,z_mm,confidence,sigma_3d_mm,fb0,fb1,lk_err0,lk_err1\n"
     }
 
     pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -645,10 +660,28 @@ mod tests {
         dead.reject();
 
         let p3 = Point3::new(1.25, -2.5, 145.75);
-        let rows: [(&Track, u64, Option<i64>, Option<(Point3<f64>, f32)>); 3] = [
-            (&live, 0, Some(1_000), Some((p3, 0.95))),
+        let rows: [(&Track, u64, Option<i64>, Option<TrackPoint3d>); 3] = [
+            (
+                &live,
+                0,
+                Some(1_000),
+                Some(TrackPoint3d {
+                    p: p3,
+                    confidence: 0.95,
+                    sigma_3d_mm: Some(0.015),
+                }),
+            ),
             (&dead, 0, Some(1_000), None),
-            (&live, 1, Some(2_000), Some((p3, 0.91))),
+            (
+                &live,
+                1,
+                Some(2_000),
+                Some(TrackPoint3d {
+                    p: p3,
+                    confidence: 0.91,
+                    sigma_3d_mm: None,
+                }),
+            ),
         ];
         let mut table = TrackTable::new();
         let mut writer = TrackTableWriter::create(&stream_path).expect("create writer");
@@ -663,10 +696,10 @@ mod tests {
         // N18: строки сэмплов 0 и 1 уже на диске, хотя писатель ещё жив.
         let streamed = std::fs::read_to_string(&stream_path).expect("read stream");
         assert!(streamed.contains(
-            "7,0,1000,10.500,20.500,30.500,40.500,Live,1.2500,-2.5000,145.7500,0.9500,"
+            "7,0,1000,10.500,20.500,30.500,40.500,Live,1.2500,-2.5000,145.7500,0.9500,0.01500,"
         ));
         assert!(streamed.contains("7,1,2000,"));
-        assert!(streamed.contains("8,0,1000,50.000,60.000,70.000,80.000,Dead,,,,,"));
+        assert!(streamed.contains("8,0,1000,50.000,60.000,70.000,80.000,Dead,,,,,,"));
         let expected_cols = TrackTable::header().trim_end().split(',').count();
         for line in streamed.lines() {
             assert_eq!(line.split(',').count(), expected_cols, "строка: {line}");
@@ -682,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn icgn_table_writes_fourteen_columns_with_optional_3d() {
+    fn icgn_table_writes_fifteen_columns_with_optional_3d() {
         let dir = std::env::temp_dir().join(format!(
             "fv_icgn_track_writer_{}",
             std::process::id()
@@ -702,7 +735,11 @@ mod tests {
                 &track,
                 2,
                 Some(2_000_000),
-                Some((Point3::new(1.5, -2.0, 150.25), 0.925)),
+                Some(TrackPoint3d {
+                    p: Point3::new(1.5, -2.0, 150.25),
+                    confidence: 0.925,
+                    sigma_3d_mm: Some(0.021),
+                }),
                 [0.98, 0.97],
             )
             .expect("write row with 3d");
@@ -717,18 +754,18 @@ mod tests {
         assert_eq!(lines.len(), 3, "заголовок и две строки");
         assert_eq!(
             lines[0],
-            "track_id,sample,pts_micros,u0,v0,u1,v1,state,x_mm,y_mm,z_mm,confidence,zncc0,zncc1"
+            "track_id,sample,pts_micros,u0,v0,u1,v1,state,x_mm,y_mm,z_mm,confidence,sigma_3d_mm,zncc0,zncc1"
         );
         assert_eq!(
             lines[1],
-            "7,2,2000000,10.500,20.250,30.500,40.750,Live,1.5000,-2.0000,150.2500,0.9250,0.9800,0.9700"
+            "7,2,2000000,10.500,20.250,30.500,40.750,Live,1.5000,-2.0000,150.2500,0.9250,0.02100,0.9800,0.9700"
         );
         assert_eq!(
             lines[2],
-            "7,3,2200000,10.500,20.250,30.500,40.750,Live,,,,,0.9600,0.9500"
+            "7,3,2200000,10.500,20.250,30.500,40.750,Live,,,,,,0.9600,0.9500"
         );
         for line in &lines {
-            assert_eq!(line.split(',').count(), 14, "строка: {line}");
+            assert_eq!(line.split(',').count(), 15, "строка: {line}");
         }
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }

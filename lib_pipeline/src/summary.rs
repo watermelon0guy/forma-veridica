@@ -292,6 +292,9 @@ pub struct ReconstructionSummary {
     pub samples_skipped_gap: u64,
     pub empty_clouds: u64,
     pub duration_sec: Option<f64>,
+    /// Отброшенный хвост каждой камеры после окончания самой короткой (7.8), с.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_tail_seconds: Vec<f64>,
     pub initial_seeds: usize,
     pub final_live_tracks: usize,
     /// Сколько треков закрыл 3D-гейт за весь прогон (12.6).
@@ -473,6 +476,7 @@ mod tests {
             samples_skipped_gap: 1,
             empty_clouds: 1,
             duration_sec: Some(0.5),
+            dropped_tail_seconds: vec![0.0, 1.25],
             initial_seeds: 5,
             final_live_tracks: 2,
             total_rejected_3d_gate: 2,
@@ -585,6 +589,7 @@ mod tests {
             samples_skipped_gap: 0,
             empty_clouds: 0,
             duration_sec: Some(0.25),
+            dropped_tail_seconds: Vec::new(),
             initial_seeds: 4,
             final_live_tracks: 2,
             total_rejected_3d_gate: 1,

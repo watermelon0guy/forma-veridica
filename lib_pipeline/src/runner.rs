@@ -8,7 +8,9 @@ use lib_cv::reconstruction::{
     gather_points_2d_from_matches, match_with_epipolar_constraint, min_visible_match_set,
     save_point_cloud_with_pts, triangulate_points_multiple, undistort_points,
 };
-use lib_cv::tracking::{Track, TrackLosses, TrackTableWriter, build_pyramids, track_from_anchor};
+use lib_cv::tracking::{
+    Track, TrackLosses, TrackPoint3d, TrackTableWriter, build_pyramids, track_from_anchor,
+};
 use lib_cv::video::{Advance, VideoError, VideoPlayer};
 use log::{debug, info, warn};
 use nalgebra::{Point2, Point3};
@@ -297,6 +299,7 @@ pub fn run_calibration(
     let mut sample_idx: usize = 0;
     let mut skipped_gap: usize = 0;
     let mut skews: Vec<i64> = Vec::new();
+    let mut last_ref_pts: Option<i64> = None;
     loop {
         match next_sample(&mut video_players, &plan)? {
             SampleOutcome::EndOfStream => break,
@@ -306,9 +309,10 @@ pub fn run_calibration(
             }
             SampleOutcome::Sample {
                 images,
+                pts_micros,
                 skew_micros,
-                ..
             } => {
+                last_ref_pts = Some(pts_micros);
                 skews.push(skew_micros);
                 let cams_imgs: Vec<image::GrayImage> =
                     images.iter().map(|i| i.to_luma8()).collect();
@@ -336,6 +340,17 @@ pub fn run_calibration(
         }
     }
     log_skew_stats(&mut skews);
+    let calib_durations: Vec<f64> = video_players.iter().map(|p| p.length_in_seconds()).collect();
+    let calib_offsets: Vec<f64> = config
+        .cameras
+        .iter()
+        .map(|c| c.start_time_in_seconds)
+        .collect();
+    let calib_processed_span = last_ref_pts
+        .map(|last| ((last - offset_ref).max(0)) as f64 / 1e6)
+        .unwrap_or(0.0);
+    let _calib_tails =
+        log_dropped_tails("Калибровка", &calib_durations, &calib_offsets, calib_processed_span);
     info!(
         "Калибровка: обработано {sample_idx} полных сэмплов (пропущено по гэпам: {skipped_gap})"
     );
@@ -650,14 +665,25 @@ pub fn run_reconstruction(
     // Счётчики жизни стартовых треков и связь PLY-вершин с треками.
     let mut track_live_samples: Vec<u64> = vec![1; tracks.len()];
     let mut track_last_pts: Vec<Option<i64>> = vec![Some(first_pts_micros); tracks.len()];
-    let ply0_by_track: HashMap<u64, (Point3<f64>, f32)> = cloud
+    let ply0_by_track: HashMap<u64, TrackPoint3d> = cloud
         .points
         .iter()
-        .filter_map(|pt| pt.track_id.map(|id| (id as u64, (pt.p, pt.confidence))))
+        .filter_map(|pt| {
+            pt.track_id.map(|id| {
+                (
+                    id as u64,
+                    TrackPoint3d {
+                        p: pt.p,
+                        confidence: pt.confidence,
+                        sigma_3d_mm: pt.sigma_3d_mm,
+                    },
+                )
+            })
+        })
         .collect();
     let mut prev_ply_3d: HashMap<u64, Point3<f64>> = ply0_by_track
         .iter()
-        .map(|(&id, &(p, _))| (id, p))
+        .map(|(&id, pt)| (id, pt.p))
         .collect();
 
     // Строки сэмпла 0 — до записи PLY: таблица важнее производного облака (N18),
@@ -905,7 +931,7 @@ pub fn run_reconstruction(
         );
 
         // §0: карта валидных 3D-вершин текущего облака для таблицы треков и |ΔX|.
-        let mut curr_ply_by_track: HashMap<u64, (Point3<f64>, f32)> =
+        let mut curr_ply_by_track: HashMap<u64, TrackPoint3d> =
             HashMap::with_capacity(cloud.points.len());
         let mut step_dx: Vec<f64> = Vec::new();
         let mut curr_ply_3d: HashMap<u64, Point3<f64>> = HashMap::with_capacity(cloud.points.len());
@@ -918,7 +944,14 @@ pub fn run_reconstruction(
                 step_dx.push((pt.p - prev).norm());
             }
             curr_ply_3d.insert(track_id, pt.p);
-            curr_ply_by_track.insert(track_id, (pt.p, pt.confidence));
+            curr_ply_by_track.insert(
+                track_id,
+                TrackPoint3d {
+                    p: pt.p,
+                    confidence: pt.confidence,
+                    sigma_3d_mm: pt.sigma_3d_mm,
+                },
+            );
         }
         prev_ply_3d = curr_ply_3d;
 
@@ -1039,6 +1072,21 @@ pub fn run_reconstruction(
         Some(last) if last >= first_pts_micros => Some((last - first_pts_micros) as f64 / 1e6),
         _ => None,
     };
+    let recon_durations: Vec<f64> = players.iter().map(|p| p.length_in_seconds()).collect();
+    let recon_offsets: Vec<f64> = config
+        .cameras
+        .iter()
+        .map(|c| c.start_time_in_seconds)
+        .collect();
+    let recon_processed_span = last_pts_micros
+        .map(|last| ((last - offset_ref).max(0)) as f64 / 1e6)
+        .unwrap_or(0.0);
+    let dropped_tail_seconds = log_dropped_tails(
+        "Реконструкция",
+        &recon_durations,
+        &recon_offsets,
+        recon_processed_span,
+    );
     let (track_length_samples, track_length_sec) = build_track_lifetimes(
         &track_live_samples,
         Some(first_pts_micros),
@@ -1065,6 +1113,7 @@ pub fn run_reconstruction(
         samples_skipped_gap: skipped_gap as u64,
         empty_clouds: empty_frames as u64,
         duration_sec,
+        dropped_tail_seconds,
         initial_seeds: tracks.len(),
         final_live_tracks: alive,
         total_rejected_3d_gate,
@@ -1236,6 +1285,49 @@ fn fmt_metric(q: &Option<Quantiles>, pick: impl Fn(&Quantiles) -> f64) -> String
         .unwrap_or_else(|| "n/a".to_string())
 }
 
+/// 7.8: считает, сколько секунд каждой камеры осталось необработанным после
+/// остановки по самой короткой камере (min-length семантика по PTS).
+fn compute_dropped_tails(
+    durations_sec: &[f64],
+    offsets_sec: &[f64],
+    processed_span_sec: f64,
+) -> Vec<f64> {
+    let span = if processed_span_sec.is_finite() {
+        processed_span_sec.max(0.0)
+    } else {
+        0.0
+    };
+    durations_sec
+        .iter()
+        .zip(offsets_sec.iter())
+        .map(|(&dur, &off)| {
+            if !dur.is_finite() || !off.is_finite() {
+                return 0.0;
+            }
+            ((dur - off).max(0.0) - span).max(0.0)
+        })
+        .collect()
+}
+
+fn log_dropped_tails(
+    stage: &str,
+    durations_sec: &[f64],
+    offsets_sec: &[f64],
+    processed_span_sec: f64,
+) -> Vec<f64> {
+    let tails = compute_dropped_tails(durations_sec, offsets_sec, processed_span_sec);
+    for (cam, &tail) in tails.iter().enumerate() {
+        if tail > 0.1 {
+            let avail = (durations_sec[cam] - offsets_sec[cam]).max(0.0);
+            info!(
+                "{stage}: хвост камеры {cam} отброшен — осталось {tail:.2} с \
+                 (доступно после офсета {avail:.2} с, обработано {processed_span_sec:.2} с)"
+            );
+        }
+    }
+    tails
+}
+
 #[cfg(test)]
 mod tests {
     use super::clear_previous_clouds;
@@ -1350,5 +1442,15 @@ mod tests {
     #[test]
     fn rejects_unknown_frame_rate() {
         assert!(SamplePlan::new(1, &[0.0, 0.0], &[10, 10], [0.0, 0.0], 1.5, 25.0).is_err());
+    }
+
+    #[test]
+    fn compute_dropped_tails_reports_longer_camera_remainder_7_8() {
+        // Камера 0: 10 с (офсет 2 с -> 8 с доступно); камера 1: 15 с (офсет 3 с -> 12 с доступно).
+        // Остановились после 8.0 с общего прогона -> хвост камеры 1 равен 4.0 с.
+        let tails = super::compute_dropped_tails(&[10.0, 15.0], &[2.0, 3.0], 8.0);
+        assert_eq!(tails.len(), 2);
+        assert!(tails[0].abs() < 1e-9);
+        assert!((tails[1] - 4.0).abs() < 1e-9);
     }
 }
