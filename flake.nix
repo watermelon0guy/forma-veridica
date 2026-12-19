@@ -18,7 +18,7 @@
       devShells = forAllSystems (
         pkgs:
         let
-          # Runtime-библиотеки для GUI-приложений (eframe / wgpu / winit) на Wayland и XWayland.
+          # Runtime-библиотеки для GUI-приложений (eframe / wgpu / winit / rfd) на Wayland и XWayland.
           guiRuntimeLibs = with pkgs; [
             wayland
             libxkbcommon
@@ -29,6 +29,7 @@
             libxi
             libxrandr
             fontconfig
+            dbus.lib
           ];
         in
         {
