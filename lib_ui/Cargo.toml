@@ -4,5 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+lib_cv = { path = "../lib_cv" }
+lib_pipeline = { path = "../lib_pipeline" }
 image = { workspace = true }
 eframe = { workspace = true }
+nalgebra = { workspace = true }
+vision-calibration = { workspace = true }
+calib-targets = { workspace = true }
+serde = { workspace = true }
