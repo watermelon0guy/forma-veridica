@@ -13,13 +13,15 @@ use lib_cv::reconstruction::{
 use lib_cv::tracking::{
     Track, TrackLosses, TrackPoint3d, TrackTableWriter, build_pyramids, track_from_anchor,
 };
+use lib_cv::roi::RoiRegion;
 use lib_cv::video::{Advance, VideoError, VideoPlayer};
 use log::{debug, info, warn};
 use nalgebra::{Point2, Point3};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use vision_calibration::core::{CorrespondenceView, NoMeta, RigView};
+use vision_calibration::core::{CameraModel, CorrespondenceView, Iso3, NoMeta, RigView};
 use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
 use crate::config::{CalibrationConfig, ReconstructionConfig, TrackerKind};
@@ -28,6 +30,95 @@ use crate::summary::{
     ReconstructionSummary, StepLosses, build_track_lifetimes,
 };
 
+/// Структурированное сообщение о прогрессе фоновой операции (калибровка / реконструкция).
+#[derive(Debug, Clone)]
+pub struct ProgressUpdate {
+    /// Доля выполнения в диапазоне `0.0..=1.0`.
+    pub fraction: f32,
+    /// Читаемое описание текущего этапа на русском.
+    pub stage: String,
+}
+
+impl ProgressUpdate {
+    pub fn new(fraction: f32, stage: impl Into<String>) -> Self {
+        Self {
+            fraction: fraction.clamp(0.0, 1.0),
+            stage: stage.into(),
+        }
+    }
+}
+
+/// Ошибка выполнения пайплайна с явным различением отмены пользователем и сбоя.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    Cancelled,
+    Failed(String),
+}
+
+impl RunError {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "Операция отменена пользователем"),
+            Self::Failed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
+
+impl From<String> for RunError {
+    fn from(value: String) -> Self {
+        Self::Failed(value)
+    }
+}
+
+impl From<&str> for RunError {
+    fn from(value: &str) -> Self {
+        Self::Failed(value.to_owned())
+    }
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), RunError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(RunError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Один сид кадра 0 для визуального предпросмотра в редакторе ROI.
+#[derive(Debug, Clone)]
+pub struct SeedPreviewPoint {
+    /// Координата на кадре камеры 0 (наблюдённая или спроецированная для 3+ камер).
+    pub cam0_px: [f32; 2],
+    /// Попала ли точка внутрь текущего ROI.
+    pub in_roi: bool,
+    /// Прошла ли точка триангуляцию, `min_confidence` и коридор глубин.
+    pub passed: bool,
+    /// Глубина по оси Z камеры 0 (мм), если триангуляция успешна.
+    pub depth_mm: Option<f64>,
+    /// Уверенность триангуляции.
+    pub confidence: f32,
+}
+
+/// Результат быстрого предпросмотра SIFT-сидов на кадре 0.
+#[derive(Debug, Clone)]
+pub struct SeedPreview {
+    pub keypoint_counts: Vec<usize>,
+    pub raw_matches: usize,
+    pub inside_roi: usize,
+    pub passed_filters: usize,
+    pub points: Vec<SeedPreviewPoint>,
+    pub depth_quantiles_mm: Option<Quantiles>,
+    /// Если `N == 2` и матчей 0, подсказка с числом матчей при обратном порядке камер.
+    pub swapped_hint: Option<usize>,
+}
 /// План выборки: ось времени строится по **фактическим** кадрам опорной камеры.
 ///
 /// Раньше сетка целей была синтетической (`offset + k·шаг`), и в клипах с
@@ -230,6 +321,22 @@ pub fn run_calibration(
     config: &CalibrationConfig,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<CalibrationBundle, String> {
+    let cancel = AtomicBool::new(false);
+    let mut adapter = |u: ProgressUpdate| on_progress(u.fraction);
+    run_calibration_with_cancel(config, &cancel, &mut adapter).map_err(|e| e.to_string())
+}
+
+/// Полный прогон калибровки с текстовым статусом этапов и поддержкой отмены.
+pub fn run_calibration_with_cancel(
+    config: &CalibrationConfig,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ProgressUpdate),
+) -> Result<CalibrationBundle, RunError> {
+    check_cancelled(cancel)?;
+    on_progress(ProgressUpdate::new(
+        0.0,
+        "Проверка конфигурации и открытие видео…",
+    ));
     // GUI зовёт раннер напрямую, минуя load_yaml, поэтому проверяем здесь же.
     config
         .validate()
@@ -243,7 +350,7 @@ pub fn run_calibration(
         return Err("frame_step должен быть больше нуля".into());
     }
     let target = config.build_target()?;
-    let (square_size_mm, target_summary) = calibration_target_info(config);
+    let (square_size_mm, target_summary, board_size_mm) = calibration_target_info(config);
 
     let mut img_rigs: Vec<RigView<NoMeta>> = Vec::new();
     // это набор обнаруженных точек на каждой камере ОТДЕЛЬНО
@@ -257,7 +364,7 @@ pub fn run_calibration(
     for camera in &config.cameras {
         match VideoPlayer::new(&camera.video_path) {
             Ok(vp) => video_players.push(vp),
-            Err(e) => return Err(format!("Проблема при создании плеера: {e}")),
+            Err(e) => return Err(RunError::Failed(format!("Проблема при создании плеера: {e}"))),
         }
     }
 
@@ -269,10 +376,10 @@ pub fn run_calibration(
     for (i, camera) in config.cameras.iter().enumerate() {
         let duration = video_players[i].length_in_seconds();
         if camera.start_time_in_seconds < 0.0 || camera.start_time_in_seconds >= duration {
-            return Err(format!(
+            return Err(RunError::Failed(format!(
                 "Офсет камеры {i} ({:.3} с) вне длительности клипа ({:.3} с)",
                 camera.start_time_in_seconds, duration
-            ));
+            )));
         }
     }
 
@@ -298,9 +405,9 @@ pub fn run_calibration(
     if let Err(e) =
         video_players[reference_idx].seek_to_time(config.cameras[reference_idx].start_time_in_seconds)
     {
-        return Err(format!(
+        return Err(RunError::Failed(format!(
             "Не удалось встать на офсет опорной камеры {reference_idx}: {e}"
-        ));
+        )));
     }
     info!("Опорная камера для оси времени: {reference_idx}");
 
@@ -312,6 +419,7 @@ pub fn run_calibration(
     let mut last_admitted_per_cam: Vec<Option<CorrespondenceView>> =
         vec![None; config.cameras.len()];
     loop {
+        check_cancelled(cancel)?;
         match next_sample(&mut video_players, &plan)? {
             SampleOutcome::EndOfStream => break,
             SampleOutcome::Gap { reason } => {
@@ -333,7 +441,15 @@ pub fn run_calibration(
                         .current_pts_micros()
                         .map(|p| (p - offset_ref) as f64)
                         .unwrap_or(0.0);
-                    on_progress((done / span).clamp(0.0, 1.0) as f32);
+                    let frac = (done / span).clamp(0.0, 1.0) as f32 * 0.72;
+                    on_progress(ProgressUpdate::new(
+                        frac,
+                        format!(
+                            "Детекция мишени: сэмпл {}, видов рига {}",
+                            sample_idx + 1,
+                            img_rigs.len()
+                        ),
+                    ));
                 }
                 // N6: одна детекция на камеру на кадр. Результат раскладывается
                 // в датасеты только после фильтра статики (4.4).
@@ -413,28 +529,46 @@ pub fn run_calibration(
     let mut cameras_intrinsics = Vec::new();
     let mut camera_views: Vec<Vec<CorrespondenceView>> = Vec::with_capacity(num_cameras);
     for cam_idx in 0..num_cameras {
+        check_cancelled(cancel)?;
+        on_progress(ProgressUpdate::new(
+            0.72 + 0.10 * (cam_idx as f32 / num_cameras.max(1) as f32),
+            format!(
+                "Калибровка интринсиков: камера {} из {}…",
+                cam_idx + 1,
+                num_cameras
+            ),
+        ));
         let ccv: Vec<CorrespondenceView> = correspondence_views
             .iter()
             .filter_map(|frame| frame[cam_idx].clone())
             .collect();
         if ccv.is_empty() {
-            return Err(format!(
+            return Err(RunError::Failed(format!(
                 "Для камеры {cam_idx} нет данных: все обнаружения пусты"
-            ));
+            )));
         }
         let intrinsic = match calibrate_camera(ccv.clone(), &config.solver) {
             Ok(it) => it,
-            Err(err) => return Err(format!("Ошибка калибровки для камеры {cam_idx}: {err}")),
+            Err(err) => {
+                return Err(RunError::Failed(format!(
+                    "Ошибка калибровки для камеры {cam_idx}: {err}"
+                )));
+            }
         };
         camera_views.push(ccv);
         cameras_intrinsics.push(intrinsic);
     }
 
+    check_cancelled(cancel)?;
     // 4.2: детерминированный holdout-сплит. Каждый 5-й rig-вид откладывается;
     // из train-интринсиков выбрасываются соответствующие per-camera кадры.
     let mut holdout_summary: Option<HoldoutSummary> = None;
     let mut holdout_rig_views: Vec<RigView<NoMeta>> = Vec::new();
     if img_rigs.len() >= 15 {
+        on_progress(ProgressUpdate::new(
+            0.82,
+            format!("Holdout-проверка ({} видов)…", img_rigs.len() / 5),
+        ));
         let mut train_rigs: Vec<RigView<NoMeta>> = Vec::new();
         let mut holdout_corr_indices: Vec<usize> = Vec::new();
         for (rig_idx, rig) in img_rigs.iter().enumerate() {
@@ -472,9 +606,13 @@ pub fn run_calibration(
         }
     }
 
+    check_cancelled(cancel)?;
+    on_progress(ProgressUpdate::new(0.90, "Оптимизация геометрии рига…"));
     let export = calibrate_multiple_with_inrinsics(img_rigs.clone(), cameras_intrinsics)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| RunError::Failed(e.to_string()))?;
 
+    check_cancelled(cancel)?;
+    on_progress(ProgressUpdate::new(0.96, "Метрология в мм и сборка отчёта…"));
     let (metrology_views, metrology_from_holdout) = if holdout_rig_views.len() >= 5 {
         (holdout_rig_views.as_slice(), true)
     } else {
@@ -491,6 +629,7 @@ pub fn run_calibration(
         created_unix_sec,
         target_summary,
         square_size_mm,
+        board_size_mm,
         frame_step: config.frame_step,
         cameras: config
             .cameras
@@ -527,6 +666,7 @@ pub fn run_calibration(
         holdout_summary,
         metrology,
     );
+    check_cancelled(cancel)?;
     info!(
         "Итог калибровки: {} (видов рига: {}, статичных пропущено: {}, rig p95: {} px, holdout p95: {} px)",
         quality.status.label_ru(),
@@ -545,6 +685,7 @@ pub fn run_calibration(
             .unwrap_or_else(|| "н/д".to_owned()),
     );
 
+    on_progress(ProgressUpdate::new(1.0, "Калибровка завершена"));
     Ok(CalibrationBundle {
         export,
         metadata: Some(metadata),
@@ -552,8 +693,8 @@ pub fn run_calibration(
     })
 }
 
-/// Название мишени для метаданных и номинальный шаг доски, мм.
-fn calibration_target_info(config: &CalibrationConfig) -> (f64, String) {
+/// Название мишени для метаданных, номинальный шаг и физические габариты `[w, h]` (мм).
+fn calibration_target_info(config: &CalibrationConfig) -> (f64, String, Option<[f64; 2]>) {
     if let Some(spec) = &config.charuco_board {
         (
             spec.square_size_mm,
@@ -564,6 +705,10 @@ fn calibration_target_info(config: &CalibrationConfig) -> (f64, String) {
                 spec.square_size_mm,
                 spec.dictionary.name()
             ),
+            Some([
+                spec.cols as f64 * spec.square_size_mm,
+                spec.rows as f64 * spec.square_size_mm,
+            ]),
         )
     } else if let Some(spec) = &config.chessboard {
         (
@@ -572,9 +717,13 @@ fn calibration_target_info(config: &CalibrationConfig) -> (f64, String) {
                 "Chessboard {}x{}, square={} mm",
                 spec.inner_rows, spec.inner_cols, spec.square_size_mm
             ),
+            Some([
+                (spec.inner_cols as f64 + 1.0) * spec.square_size_mm,
+                (spec.inner_rows as f64 + 1.0) * spec.square_size_mm,
+            ]),
         )
     } else {
-        (0.0, "неизвестная мишень".to_owned())
+        (0.0, "неизвестная мишень".to_owned(), None)
     }
 }
 
@@ -612,11 +761,32 @@ pub fn run_reconstruction(
     calibration: &CalibrationBundle,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), String> {
+    let cancel = AtomicBool::new(false);
+    let mut adapter = |u: ProgressUpdate| on_progress(u.fraction);
+    run_reconstruction_with_cancel(config, calibration, &cancel, &mut adapter)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Полный прогон реконструкции с текстовым статусом этапов, ROI-фильтрацией
+/// и отменой; при успехе возвращает готовую сводку метрик (`summary.yaml`).
+pub fn run_reconstruction_with_cancel(
+    config: &ReconstructionConfig,
+    calibration: &CalibrationBundle,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ProgressUpdate),
+) -> Result<ReconstructionSummary, RunError> {
+    check_cancelled(cancel)?;
+    on_progress(ProgressUpdate::new(
+        0.0,
+        "Проверка конфигурации и открытие видео…",
+    ));
     let calibration_data = &calibration.export;
     // GUI зовёт раннер напрямую, минуя load_yaml: без этого NaN в пороге
     // молча выключил бы эпиполярный гейт.
+    // Используем `validate_for_run`, чтобы калибровка в памяти работала без пути на диске.
     config
-        .validate()
+        .validate_for_run()
         .map_err(|e| format!("Некорректный конфиг реконструкции: {e}"))?;
     if calibration_data.cameras.len() != config.cameras.len() {
         return Err("Кол-во камер не совпадает в данных о калибровке и в настройках реконструкции, так быть не должно...".into());
@@ -631,9 +801,9 @@ pub fn run_reconstruction(
 
     // Эпиполярная геометрия и триангуляция требуют минимум двух камер.
     if num_cameras < 2 {
-        return Err(format!(
+        return Err(RunError::Failed(format!(
             "Реконструкция требует минимум 2 камеры, в калибровке их {num_cameras} (см. 15.1)"
-        ));
+        )));
     }
 
     let mut players: Vec<VideoPlayer> = config
@@ -655,10 +825,10 @@ pub fn run_reconstruction(
     for (i, camera) in config.cameras.iter().enumerate() {
         let duration = players[i].length_in_seconds();
         if camera.start_time_in_seconds < 0.0 || camera.start_time_in_seconds >= duration {
-            return Err(format!(
+            return Err(RunError::Failed(format!(
                 "Офсет камеры {i} ({:.3} с) вне длительности клипа ({:.3} с)",
                 camera.start_time_in_seconds, duration
-            ));
+            )));
         }
     }
 
@@ -680,9 +850,9 @@ pub fn run_reconstruction(
     let reference = plan.reference;
     let offset_ref = plan.offsets_micros[reference];
     if let Err(e) = players[reference].seek_to_time(config.cameras[reference].start_time_in_seconds) {
-        return Err(format!(
+        return Err(RunError::Failed(format!(
             "Не удалось встать на офсет опорной камеры {reference}: {e}"
-        ));
+        )));
     }
     info!("Опорная камера для оси времени: {reference}");
 
@@ -691,6 +861,7 @@ pub fn run_reconstruction(
     let mut skipped_gap: usize = 0;
     let mut skews: Vec<i64> = Vec::new();
     let (first_frames, first_pts_micros) = loop {
+        check_cancelled(cancel)?;
         match next_sample(&mut players, &plan)? {
             SampleOutcome::Sample {
                 images,
@@ -717,6 +888,11 @@ pub fn run_reconstruction(
         return Err("В клипе опорной камеры нет кадров после нулевого".into());
     }
 
+    check_cancelled(cancel)?;
+    on_progress(ProgressUpdate::new(
+        0.03,
+        "Поиск и матчинг SIFT-сидов на кадре 0…",
+    ));
     let match_options = MatchOptions {
         band_px: config.params.seed_band_px,
         ratio: config.params.seed_ratio,
@@ -725,6 +901,7 @@ pub fn run_reconstruction(
     };
     let (seeds_raw, keypoint_counts) =
         match_multiview_seeds(&first_frames, calibration_data, &match_options);
+    check_cancelled(cancel)?;
 
     // 17.4 + 16.1: пустой матчинг — это отказ, а не «успешная пустая реконструкция».
     if seeds_raw.is_empty() {
@@ -752,13 +929,50 @@ pub fn run_reconstruction(
                 ));
             }
         }
-        return Err(message);
+        return Err(RunError::Failed(message));
     }
+
+    // 14.1: фильтрация сидов кадра 0 по области интереса ROI (после матчинга,
+    // чтобы не ослаблять Lowe-ratio у границы ROI).
+    let cam0_model: Option<(Iso3, CameraModel)> = calibration_data
+        .cameras
+        .first()
+        .and_then(|cam| cam.build().ok())
+        .zip(calibration_data.cam_se3_rig.first().copied())
+        .map(|(model, pose)| (pose, model));
+    let mut total_rejected_roi: usize = 0;
+    let seeds_before_roi = seeds_raw.len();
+    let seeds_raw: Vec<Vec<Option<Point2<f64>>>> = if config.roi.is_empty() {
+        seeds_raw
+    } else {
+        let mut kept = Vec::with_capacity(seeds_raw.len());
+        for obs in seeds_raw {
+            if let Some(p0) = obs.first().and_then(|p| *p)
+                && !config.roi.contains(p0.x as f32, p0.y as f32)
+            {
+                total_rejected_roi += 1;
+                continue;
+            }
+            kept.push(obs);
+        }
+        if kept.is_empty() {
+            return Err(RunError::Failed(format!(
+                "Кадр 0: ни один из {seeds_before_roi} найденных сидов не попал в заданную область интереса ROI."
+            )));
+        }
+        info!(
+            "Кадр 0 (ROI): оставлено {} из {} сидов (отсечено {})",
+            kept.len(),
+            seeds_before_roi,
+            total_rejected_roi
+        );
+        kept
+    };
 
     let undistorted_observations = undistort_observations(&seeds_raw, calibration_data);
     let (mut points_3d, binary_mask) =
         triangulate_points_variable(&undistorted_observations, calibration_data)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| RunError::Failed(e.to_string()))?;
 
     // Идентификаторы сидов проставляем ДО фильтров облака: по ним находим,
     // какие сиды выжили после confidence и коридора глубин кадра 0.
@@ -795,6 +1009,18 @@ pub fn run_reconstruction(
         config.params.depth_min_mm,
         config.params.depth_max_mm,
     );
+    if !config.roi.is_empty() {
+        // Для 3+ камер часть сидов могла не иметь наблюдения в камере 0;
+        // проверяем проекцию их 3D-точек в камеру 0.
+        let before_3d_roi = cloud.points.len();
+        filter_point_cloud_by_cam0_roi(
+            &mut cloud,
+            &seeds_raw,
+            cam0_model.as_ref(),
+            &config.roi,
+        );
+        total_rejected_roi += before_3d_roi - cloud.points.len();
+    }
     info!(
         "Кадр 0: отфильтровано {} точек, оставлено {}",
         before - cloud.points.len(),
@@ -802,11 +1028,16 @@ pub fn run_reconstruction(
     );
 
     if cloud.points.is_empty() {
-        return Err(format!(
+        let roi_note = if config.roi.is_empty() {
+            ""
+        } else {
+            ", ROI"
+        };
+        return Err(RunError::Failed(format!(
             "Кадр 0: все {before} триангулированных точек отфильтрованы по confidence \
-             (min_confidence = {}) или коридору глубин. Прогон дал бы пустые облака.",
+             (min_confidence = {}){roi_note} или коридору глубин. Прогон дал бы пустые облака.",
             config.params.min_confidence
-        ));
+        )));
     }
 
     // Выжившие сиды: порядок в cloud.points совпадает с возрастанием seed_idx.
@@ -849,10 +1080,10 @@ pub fn run_reconstruction(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(format!(
+            return Err(RunError::Failed(format!(
                 "Не удалось удалить старую сводку метрик {}: {e}",
                 summary_path.display()
-            ));
+            )));
         }
     }
 
@@ -1009,10 +1240,15 @@ pub fn run_reconstruction(
             .current_pts_micros()
             .map(|p| (p - offset_ref) as f64)
             .unwrap_or(0.0);
-        on_progress((done / span).clamp(0.0, 1.0) as f32);
+        let frac = 0.08 + 0.90 * (done / span).clamp(0.0, 1.0) as f32;
+        on_progress(ProgressUpdate::new(
+            frac,
+            format!("Кадр 0 готов: сидов {}", tracks.len()),
+        ));
     }
 
     loop {
+        check_cancelled(cancel)?;
         let (curr_frames, pts_micros) = match next_sample(&mut players, &plan)? {
             SampleOutcome::EndOfStream => break,
             SampleOutcome::Gap { reason } => {
@@ -1138,6 +1374,25 @@ pub fn run_reconstruction(
         };
 
         // Облако строится из живых треков: тождество точки важнее их числа.
+        // 14.1: если задан единый ROI на всё видео, трек, вышедший за ROI на
+        // камере 0, закрывается навсегда.
+        if !config.roi.is_empty() {
+            for (idx, track) in tracks.iter_mut().enumerate() {
+                if !track.state.is_live() {
+                    continue;
+                }
+                if let Some(p0) = track.current.first().and_then(|p| *p)
+                    && !config.roi.contains(p0.x as f32, p0.y as f32)
+                {
+                    track.reject();
+                    if let TrackerState::Icgn { tracker, .. } = &mut tracker {
+                        tracker.kill(idx);
+                    }
+                    total_rejected_roi += 1;
+                }
+            }
+        }
+
         let live_indices: Vec<usize> = tracks
             .iter()
             .enumerate()
@@ -1200,6 +1455,25 @@ pub fn run_reconstruction(
             config.params.depth_min_mm,
             config.params.depth_max_mm,
         );
+        let mut roi_rejected_3d_tracks: HashSet<u64> = HashSet::new();
+        if !config.roi.is_empty() {
+            // Для 3+ камер: если камера 0 уже закрыта для трека, проверяем
+            // проекцию его 3D-точки обратно в ROI камеры 0.
+            cloud.points.retain(|pt| {
+                let Some(tid) = pt.track_id else {
+                    return false;
+                };
+                let obs0 = tracks
+                    .get(tid)
+                    .and_then(|t| t.current.first().copied().flatten());
+                let ok = point_in_cam0_roi(obs0, Some(&pt.p), cam0_model.as_ref(), &config.roi);
+                if !ok {
+                    roi_rejected_3d_tracks.insert(tid as u64);
+                }
+                ok
+            });
+            total_rejected_roi += roi_rejected_3d_tracks.len();
+        }
 
         // §0: карта валидных 3D-вершин текущего облака для таблицы треков и |ΔX|.
         let mut curr_ply_by_track: HashMap<u64, TrackPoint3d> =
@@ -1240,7 +1514,10 @@ pub fn run_reconstruction(
                 if let TrackerState::Icgn { tracker, .. } = &mut tracker {
                     tracker.kill(idx);
                 }
-                rejected_3d_step += 1;
+                // Не дублируем учёт трека, который уже отсечён по 3D-ROI выше.
+                if !roi_rejected_3d_tracks.contains(&tracks[idx].id) {
+                    rejected_3d_step += 1;
+                }
             }
         }
         total_rejected_3d_gate += rejected_3d_step;
@@ -1326,17 +1603,35 @@ pub fn run_reconstruction(
                 .current_pts_micros()
                 .map(|p| (p - offset_ref) as f64)
                 .unwrap_or(0.0);
-            on_progress((done / span).clamp(0.0, 1.0) as f32);
+            let frac = 0.08 + 0.90 * (done / span).clamp(0.0, 1.0) as f32;
+            on_progress(ProgressUpdate::new(
+                frac,
+                format!("Трекинг: сэмпл {frame_idx}, живых точек {live_count}"),
+            ));
         }
 
         if !advance_reference(&mut players, &plan)? {
             break;
         }
     }
+    check_cancelled(cancel)?;
+    on_progress(ProgressUpdate::new(0.99, "Сохранение сводки метрик…"));
     log_skew_stats(&mut skews);
     table_writer
         .flush()
         .map_err(|e| format!("Не удалось сбросить таблицу треков на диск: {e}"))?;
+
+    if frame_idx <= 1 && skipped_gap > 0 {
+        return Err(RunError::Failed(format!(
+            "Ни одного общего сэмпла: все {skipped_gap} целей попали в разрывы времени (N9)"
+        )));
+    }
+    if frame_idx > 1 && empty_frames == frame_idx - 1 {
+        return Err(RunError::Failed(format!(
+            "Все {} кадров после нулевого пусты — прогон бессмысленен (17.4)",
+            frame_idx - 1
+        )));
+    }
 
     let alive = tracks.iter().filter(|t| t.state.is_live()).count();
     let duration_sec = match last_pts_micros {
@@ -1388,6 +1683,7 @@ pub fn run_reconstruction(
         initial_seeds: tracks.len(),
         final_live_tracks: alive,
         total_rejected_3d_gate,
+        total_rejected_roi,
         track_length_samples,
         track_length_sec,
         ply_points_per_sample: Quantiles::from_f32(&all_ply_points),
@@ -1435,11 +1731,6 @@ pub fn run_reconstruction(
         table_rows
     );
     info!("3D-гейт закрыл треков: {total_rejected_3d_gate}");
-    if frame_idx <= 1 && skipped_gap > 0 {
-        return Err(format!(
-            "Ни одного общего сэмпла: все {skipped_gap} целей попали в разрывы времени (N9)"
-        ));
-    }
     let total_targets = frame_idx + skipped_gap;
     if total_targets > 0 && skipped_gap as f64 / total_targets as f64 > 0.05 {
         warn!(
@@ -1449,7 +1740,7 @@ pub fn run_reconstruction(
             100.0 * skipped_gap as f64 / total_targets as f64
         );
     }
-    on_progress(1.0);
+    on_progress(ProgressUpdate::new(1.0, "Реконструкция завершена"));
 
     if empty_frames > 0 {
         warn!(
@@ -1457,17 +1748,236 @@ pub fn run_reconstruction(
             frame_idx - 1
         );
     }
-    if frame_idx > 1 && empty_frames == frame_idx - 1 {
-        return Err(format!(
-            "Все {} кадров после нулевого пусты — прогон бессмысленен (17.4)",
-            frame_idx - 1
-        ));
-    }
 
     info!(
         "Пайплайн завершён. Сэмплов: {frame_idx} (пустых: {empty_frames}, пропущено по гэпам: {skipped_gap})"
     );
-    Ok(())
+    Ok(summary)
+}
+
+/// Быстрый предпросмотр SIFT-сидов на кадре 0 без создания файлов вывода и запуска трекинга.
+///
+/// Не требует заполненного `output_dir`: предназначен для интерактивной проверки
+/// ROI, калибровки и подбора коридора глубин в GUI.
+pub fn preview_frame0_seeds(
+    config: &ReconstructionConfig,
+    calibration: &CalibrationBundle,
+) -> Result<SeedPreview, String> {
+    let calibration_data = &calibration.export;
+    config.validate_params_and_cameras()?;
+    if calibration_data.cameras.len() != config.cameras.len() {
+        return Err(format!(
+            "Число камер не совпадает: в калибровке {}, выбрано видео {}",
+            calibration_data.cameras.len(),
+            config.cameras.len()
+        ));
+    }
+    let num_cameras = calibration_data.cameras.len();
+
+    let mut players: Vec<VideoPlayer> = config
+        .cameras
+        .iter()
+        .map(|cam| VideoPlayer::new(&cam.video_path).map_err(|err| err.to_string()))
+        .collect::<Result<_, _>>()?;
+    check_camera_inputs(&players, config.cameras.iter().map(|c| c.video_path.clone()))?;
+    let video_sizes: Vec<(u32, u32)> = players.iter().map(|p| p.size()).collect();
+    check_calibration_resolution(calibration, &video_sizes)?;
+
+    for (i, camera) in config.cameras.iter().enumerate() {
+        let duration = players[i].length_in_seconds();
+        if camera.start_time_in_seconds < 0.0 || camera.start_time_in_seconds >= duration {
+            return Err(format!(
+                "Офсет камеры {i} ({:.3} с) вне длительности клипа ({:.3} с)",
+                camera.start_time_in_seconds, duration
+            ));
+        }
+    }
+
+    let fps_per_camera: Vec<f32> = players.iter().map(|p| p.nominal_fps()).collect();
+    let total_frames: Vec<u64> = players.iter().map(|p| p.total_frames()).collect();
+    let plan = SamplePlan::new(
+        config.params.frame_step.max(1),
+        &fps_per_camera,
+        &total_frames,
+        config.cameras.iter().map(|c| c.start_time_in_seconds),
+        config.params.sampling.pair_search_frames,
+        config.params.sampling.max_pair_skew_ms,
+    )?;
+    let reference = plan.reference;
+    players[reference]
+        .seek_to_time(config.cameras[reference].start_time_in_seconds)
+        .map_err(|e| format!("Не удалось встать на офсет опорной камеры {reference}: {e}"))?;
+
+    let first_frames = loop {
+        match next_sample(&mut players, &plan)? {
+            SampleOutcome::Sample { images, .. } => break images,
+            SampleOutcome::Gap { .. } => {
+                if !advance_reference(&mut players, &plan)? {
+                    return Err(
+                        "Клип пуст: ни одного полного сэмпла без разрыва времени".to_owned(),
+                    );
+                }
+            }
+            SampleOutcome::EndOfStream => return Err("Клип пуст: кадра 0 нет".to_owned()),
+        }
+    };
+
+    let match_options = MatchOptions {
+        band_px: config.params.seed_band_px,
+        ratio: config.params.seed_ratio,
+        depth_min_mm: config.params.depth_min_mm,
+        depth_max_mm: config.params.depth_max_mm,
+    };
+    let (seeds_raw, keypoint_counts) =
+        match_multiview_seeds(&first_frames, calibration_data, &match_options);
+    let raw_matches = seeds_raw.len();
+
+    let swapped_hint = if raw_matches == 0 && num_cameras == 2 {
+        let swapped_frames = vec![first_frames[1].clone(), first_frames[0].clone()];
+        let (swapped_seeds, _) =
+            match_multiview_seeds(&swapped_frames, calibration_data, &match_options);
+        (!swapped_seeds.is_empty()).then_some(swapped_seeds.len())
+    } else {
+        None
+    };
+
+    if seeds_raw.is_empty() {
+        return Ok(SeedPreview {
+            keypoint_counts,
+            raw_matches: 0,
+            inside_roi: 0,
+            passed_filters: 0,
+            points: Vec::new(),
+            depth_quantiles_mm: None,
+            swapped_hint,
+        });
+    }
+
+    let cam0_model: Option<(Iso3, CameraModel)> = calibration_data
+        .cameras
+        .first()
+        .and_then(|cam| cam.build().ok())
+        .zip(calibration_data.cam_se3_rig.first().copied())
+        .map(|(model, pose)| (pose, model));
+
+    let undistorted = undistort_observations(&seeds_raw, calibration_data);
+    let (triangulated, binary_mask) =
+        triangulate_points_variable(&undistorted, calibration_data).map_err(|e| e.to_string())?;
+
+    let mut points = Vec::with_capacity(seeds_raw.len());
+    let mut inside_roi = 0usize;
+    let mut passed_filters = 0usize;
+    let mut depths_in_roi = Vec::new();
+    let mut tri_idx = 0usize;
+
+    for (obs, &ok) in seeds_raw.iter().zip(binary_mask.iter()) {
+        let pt3 = if ok {
+            let p = &triangulated[tri_idx];
+            tri_idx += 1;
+            Some(p)
+        } else {
+            None
+        };
+
+        let cam0_px = match obs.first().and_then(|p| *p) {
+            Some(p) => Some([p.x as f32, p.y as f32]),
+            None => pt3.and_then(|p| project_to_cam0(&p.p, cam0_model.as_ref())),
+        };
+        let Some(cam0_px) = cam0_px else {
+            continue;
+        };
+
+        let in_roi = config.roi.allows(cam0_px[0], cam0_px[1]);
+        if in_roi {
+            inside_roi += 1;
+        }
+        let (depth_mm, confidence, passed_geom) = match pt3 {
+            Some(p) => {
+                let z = p.p.z;
+                let depth_ok = (config.params.depth_min_mm <= 0.0
+                    || z >= config.params.depth_min_mm)
+                    && (config.params.depth_max_mm <= 0.0 || z <= config.params.depth_max_mm);
+                let conf_ok = p.confidence >= config.params.min_confidence;
+                if in_roi && conf_ok && z.is_finite() && z > 0.0 {
+                    depths_in_roi.push(z);
+                }
+                (Some(z), p.confidence, depth_ok && conf_ok)
+            }
+            None => (None, 0.0, false),
+        };
+        let passed = in_roi && passed_geom;
+        if passed {
+            passed_filters += 1;
+        }
+        points.push(SeedPreviewPoint {
+            cam0_px,
+            in_roi,
+            passed,
+            depth_mm,
+            confidence,
+        });
+    }
+
+    Ok(SeedPreview {
+        keypoint_counts,
+        raw_matches,
+        inside_roi,
+        passed_filters,
+        points,
+        depth_quantiles_mm: Quantiles::from_f64(&depths_in_roi),
+        swapped_hint,
+    })
+}
+
+fn project_to_cam0(
+    world: &Point3<f64>,
+    cam0_model: Option<&(Iso3, CameraModel)>,
+) -> Option<[f32; 2]> {
+    let (cam0_se3_rig, model) = cam0_model?;
+    let pc = *cam0_se3_rig * *world;
+    if pc.z <= 0.0 {
+        return None;
+    }
+    let px = model.project_point(&pc)?;
+    Some([px.x as f32, px.y as f32])
+}
+
+fn point_in_cam0_roi(
+    obs_cam0: Option<Point2<f64>>,
+    pt3: Option<&Point3<f64>>,
+    cam0_model: Option<&(Iso3, CameraModel)>,
+    roi: &RoiRegion,
+) -> bool {
+    if roi.is_empty() {
+        return true;
+    }
+    if let Some(p0) = obs_cam0 {
+        return roi.contains(p0.x as f32, p0.y as f32);
+    }
+    if let Some(world) = pt3
+        && let Some([x, y]) = project_to_cam0(world, cam0_model)
+    {
+        return roi.contains(x, y);
+    }
+    false
+}
+
+fn filter_point_cloud_by_cam0_roi(
+    cloud: &mut PointCloud,
+    observations: &[Vec<Option<Point2<f64>>>],
+    cam0_model: Option<&(Iso3, CameraModel)>,
+    roi: &RoiRegion,
+) {
+    if roi.is_empty() {
+        return;
+    }
+    cloud.points.retain(|pt| {
+        let obs0 = pt
+            .track_id
+            .and_then(|id| observations.get(id))
+            .and_then(|obs| obs.first().copied().flatten());
+        point_in_cam0_roi(obs0, Some(&pt.p), cam0_model, roi)
+    });
 }
 
 /// Проверки перед прогоном: камеры должны смотреть разные файлы и иметь
@@ -1677,10 +2187,15 @@ fn log_dropped_tails(
 #[cfg(test)]
 mod tests {
     use super::clear_previous_clouds;
-    use super::{SamplePlan, check_calibration_resolution, pair_target, skew_accepted};
+    use super::{
+        ProgressUpdate, SamplePlan, check_calibration_resolution, pair_target,
+        run_calibration_with_cancel, run_reconstruction_with_cancel, skew_accepted,
+    };
+    use crate::config::{CalibrationConfig, ReconstructionConfig};
     use lib_cv::calibration::{
         CalibratedCameraMeta, CalibrationBundle, CalibrationMetadata,
     };
+    use std::sync::atomic::AtomicBool;
     use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
     fn minimal_export() -> RigExtrinsicsExport {
@@ -1722,6 +2237,7 @@ per_cam_reproj_errors: [0.0, 0.0]
                 created_unix_sec: 0,
                 target_summary: "ChArUco 11x8, square=20 mm, DICT_6X6_100".to_owned(),
                 square_size_mm: 20.0,
+                board_size_mm: Some([160.0, 220.0]),
                 frame_step: 5,
                 cameras: vec![camera_meta(0), camera_meta(1)],
             }),
@@ -1869,5 +2385,62 @@ per_cam_reproj_errors: [0.0, 0.0]
         assert_eq!(tails.len(), 2);
         assert!(tails[0].abs() < 1e-9);
         assert!((tails[1] - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cancel_flag_aborts_runs_immediately() {
+        let cancel = AtomicBool::new(true);
+        let calib_cfg = CalibrationConfig::new_chessboard(
+            calib_targets::printable::ChessboardTargetSpec::new(8, 11, 1.5),
+        );
+        let mut progress = |_u: ProgressUpdate| {};
+        let err = run_calibration_with_cancel(&calib_cfg, &cancel, &mut progress)
+            .expect_err("отменённая калибровка должна сразу вернуть Cancelled");
+        assert!(err.is_cancelled());
+
+        let recon_cfg = ReconstructionConfig::default();
+        let bundle = calibration_bundle(1280, 800);
+        let err = run_reconstruction_with_cancel(&recon_cfg, &bundle, &cancel, &mut progress)
+            .expect_err("отменённая реконструкция должна сразу вернуть Cancelled");
+        assert!(err.is_cancelled());
+    }
+
+    #[test]
+    fn calibration_target_info_returns_board_dimensions_mm() {
+        let chess = CalibrationConfig::new_chessboard(
+            calib_targets::printable::ChessboardTargetSpec::new(8, 11, 1.5),
+        );
+        let (step, _, size) = super::calibration_target_info(&chess);
+        assert!((step - 1.5).abs() < 1e-12);
+        // 11x8 внутренних углов -> 12x9 квадратов по 1.5 мм = 18.0 x 13.5 мм.
+        let size = size.expect("габариты шахматки");
+        assert!((size[0] - 18.0).abs() < 1e-9);
+        assert!((size[1] - 13.5).abs() < 1e-9);
+
+        let charuco = CalibrationConfig::new_charuco(
+            calib_targets::printable::CharucoTargetSpec::new(
+                11,
+                8,
+                20.0,
+                0.55,
+                calib_targets::aruco::builtins::DICT_6X6_100,
+            ),
+        );
+        let (c_step, _, c_size) = super::calibration_target_info(&charuco);
+        assert!((c_step - 20.0).abs() < 1e-12);
+        let c_size = c_size.expect("габариты ChArUco");
+        assert!((c_size[0] - 160.0).abs() < 1e-9);
+        assert!((c_size[1] - 220.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reconstruction_validate_for_run_allows_in_memory_calibration() {
+        let mut cfg = ReconstructionConfig::default();
+        cfg.cameras.push(crate::config::CameraConfig::new(std::path::Path::new("/tmp/a.avi")));
+        cfg.cameras.push(crate::config::CameraConfig::new(std::path::Path::new("/tmp/b.avi")));
+        cfg.output_dir = std::path::PathBuf::from("/tmp/out");
+        // Пустой calibration_path: load_yaml/validate отклонит, но in-memory run примет.
+        assert!(cfg.validate().is_err());
+        assert!(cfg.validate_for_run().is_ok());
     }
 }

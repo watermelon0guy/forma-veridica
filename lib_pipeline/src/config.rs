@@ -7,6 +7,7 @@ use calib_targets::{
 };
 use lib_cv::calibration::{CalibrationTarget, DatasetParams, DetectionParams, SolverParams};
 use lib_cv::dic::IcgnParams;
+use lib_cv::roi::RoiRegion;
 use serde::{Deserialize, Serialize};
 
 
@@ -34,6 +35,7 @@ impl Default for SamplingParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalibrationConfig {
     pub cameras: Vec<CameraConfig>,
+    #[serde(default)]
     pub output_path: PathBuf,
     pub frame_step: u64,
     /// Как спаривать кадры камер по времени.
@@ -252,14 +254,26 @@ impl CalibrationConfig {
         config.validate()?;
         Ok(config)
     }
+
+    /// Загружает YAML без валидации (для CLI, где путь вывода подставляется после чтения).
+    pub fn load_yaml_unchecked(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let file = std::fs::File::open(path)?;
+        let config: Self = serde_yml::from_reader(file)?;
+        Ok(config)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconstructionConfig {
     pub cameras: Vec<CameraConfig>,
+    #[serde(default)]
     pub calibration_path: PathBuf,
+    #[serde(default)]
     pub output_dir: PathBuf,
     pub params: ReconstructionParams,
+    /// Единая полигональная область интереса в пикселях камеры 0 (пустая — весь кадр).
+    #[serde(default, skip_serializing_if = "RoiRegion::is_empty")]
+    pub roi: RoiRegion,
 }
 
 impl Default for ReconstructionConfig {
@@ -269,6 +283,7 @@ impl Default for ReconstructionConfig {
             calibration_path: PathBuf::default(),
             output_dir: PathBuf::default(),
             params: ReconstructionParams::default(),
+            roi: RoiRegion::default(),
         }
     }
 }
@@ -336,16 +351,29 @@ impl Default for ReconstructionParams {
 
 impl ReconstructionConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.cameras.len() < 2 {
-            return Err("Нужно минимум две камеры".to_owned());
-        }
-
         if self.calibration_path.as_os_str().is_empty() {
             return Err("Не указан путь к файлу калибровки".to_owned());
         }
-
         if self.output_dir.as_os_str().is_empty() {
             return Err("Не указана папка для облаков точек".to_owned());
+        }
+        self.validate_params_and_cameras()
+    }
+
+    /// Проверка для запуска реконструкции, когда `CalibrationBundle` уже передан
+    /// в памяти (не требует заполненного `calibration_path`).
+    pub fn validate_for_run(&self) -> Result<(), String> {
+        if self.output_dir.as_os_str().is_empty() {
+            return Err("Не указана папка для облаков точек".to_owned());
+        }
+        self.validate_params_and_cameras()
+    }
+
+    /// Проверка камер и параметров без требования `calibration_path` и `output_dir`
+    /// (используется для предпросмотра сидов кадра 0).
+    pub fn validate_params_and_cameras(&self) -> Result<(), String> {
+        if self.cameras.len() < 2 {
+            return Err("Нужно минимум две камеры".to_owned());
         }
 
         if self.params.frame_step == 0 {
@@ -452,6 +480,8 @@ impl ReconstructionConfig {
             }
         }
 
+        self.roi.validate()?;
+
         Ok(())
     }
     pub fn save_to_yaml(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -464,6 +494,13 @@ impl ReconstructionConfig {
         let file = std::fs::File::open(path)?;
         let config: Self = serde_yml::from_reader(file)?;
         config.validate()?;
+        Ok(config)
+    }
+
+    /// Загружает YAML без валидации (для CLI, где `output_dir` задаётся аргументом).
+    pub fn load_yaml_unchecked(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let file = std::fs::File::open(path)?;
+        let config: Self = serde_yml::from_reader(file)?;
         Ok(config)
     }
 }

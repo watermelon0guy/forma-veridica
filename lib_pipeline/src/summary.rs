@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 pub struct Quantiles {
     pub count: usize,
     pub min: f64,
+    #[serde(default)]
+    pub p05: f64,
     pub median: f64,
     pub p90: f64,
     pub p95: f64,
@@ -39,6 +41,7 @@ impl Quantiles {
         Some(Self {
             count: n,
             min: sorted[0],
+            p05: percentile_sorted(&sorted, 5.0),
             median: percentile_sorted(&sorted, 50.0),
             p90: percentile_sorted(&sorted, 90.0),
             p95: percentile_sorted(&sorted, 95.0),
@@ -63,6 +66,7 @@ impl Quantiles {
         Some(Self {
             count: n,
             min: sorted[0] as f64,
+            p05: percentile_sorted_f32(&sorted, 5.0),
             median: percentile_sorted_f32(&sorted, 50.0),
             p90: percentile_sorted_f32(&sorted, 90.0),
             p95: percentile_sorted_f32(&sorted, 95.0),
@@ -287,6 +291,7 @@ pub struct PerSampleSummary {
 pub struct ReconstructionSummary {
     pub schema_version: u32,
     /// Использованный трекер: `lk` или `icgn`.
+    #[serde(default)]
     pub tracker: String,
     pub samples_processed: u64,
     pub samples_skipped_gap: u64,
@@ -300,6 +305,9 @@ pub struct ReconstructionSummary {
     /// Сколько треков закрыл 3D-гейт за весь прогон (12.6).
     #[serde(default)]
     pub total_rejected_3d_gate: usize,
+    /// Сколько сидов/треков отсечено областью интереса ROI (14.1).
+    #[serde(default)]
+    pub total_rejected_roi: usize,
     /// Длина жизни стартового трека в сэмплах.
     pub track_length_samples: Option<Quantiles>,
     /// Длина жизни стартового трека в секундах.
@@ -480,6 +488,7 @@ mod tests {
             initial_seeds: 5,
             final_live_tracks: 2,
             total_rejected_3d_gate: 2,
+            total_rejected_roi: 0,
             track_length_samples: quantiles.clone(),
             track_length_sec: Quantiles::from_f64(&[0.0, 0.25, 0.5]),
             ply_points_per_sample: Quantiles::from_f32(&[4.0, 3.0, 2.0]),
@@ -593,6 +602,7 @@ mod tests {
             initial_seeds: 4,
             final_live_tracks: 2,
             total_rejected_3d_gate: 1,
+            total_rejected_roi: 0,
             track_length_samples: Quantiles::from_f64(&[1.0, 2.0]),
             track_length_sec: Quantiles::from_f64(&[0.0, 0.25]),
             ply_points_per_sample: Quantiles::from_f32(&[4.0, 2.0]),
