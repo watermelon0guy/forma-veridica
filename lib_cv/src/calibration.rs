@@ -40,10 +40,11 @@ pub mod report;
 
 pub use params::{DatasetParams, DetectionParams, SolverParams};
 pub use report::{
-    CalibrationBundle, CalibrationMetadata, CalibrationQualityReport, CalibratedCameraMeta,
-    CameraQualitySummary, HoldoutSummary, MetrologySummary, QualityCheck, QualityStatus,
-    ReprojSummary, board_motion_px, evaluate_board_metrology, evaluate_calibration_quality,
-    evaluate_holdout_rig,
+    COVERAGE_GRID_COLS, COVERAGE_GRID_ROWS, CalibrationBundle, CalibrationMetadata,
+    CalibrationQualityReport, CalibratedCameraMeta, CameraQualitySummary, HoldoutSummary,
+    MetrologySummary, QualityCheck, QualityStatus, ReprojSummary, RigPairGeometry,
+    board_motion_px, compute_rig_pair_geometries, evaluate_board_metrology,
+    evaluate_calibration_quality, evaluate_holdout_rig,
 };
 
 /// Калибровочная мишень, поддерживаемая пайплайном.

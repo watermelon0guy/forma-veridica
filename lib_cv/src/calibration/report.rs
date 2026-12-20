@@ -15,6 +15,11 @@ use vision_calibration::rig_extrinsics::RigExtrinsicsExport;
 
 use crate::reconstruction::{triangulate_points_variable, undistort_points};
 
+/// Число столбцов сетки покрытия кадра.
+pub const COVERAGE_GRID_COLS: usize = 8;
+/// Число строк сетки покрытия кадра.
+pub const COVERAGE_GRID_ROWS: usize = 6;
+
 /// Полный сохраняемый артефакт калибровки: экспорт риг-калибровки плюс
 /// метаданные и отчёт о качестве.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +37,9 @@ pub struct CalibrationMetadata {
     pub created_unix_sec: u64,
     pub target_summary: String,
     pub square_size_mm: f64,
+    /// Физические габариты калибровочной мишени `[ширина, высота]` в мм (для 3D-сцены).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_size_mm: Option<[f64; 2]>,
     pub frame_step: u64,
     pub cameras: Vec<CalibratedCameraMeta>,
 }
@@ -142,6 +150,48 @@ pub struct CameraQualitySummary {
     pub coverage_fraction: f64,
     pub bbox_coverage_x: f64,
     pub bbox_coverage_y: f64,
+    /// Плотность обнаруженных углов по сетке `COVERAGE_GRID_COLS x COVERAGE_GRID_ROWS` (строчно).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage_grid: Vec<u32>,
+}
+
+/// Парная геометрия камер в риге: базовое расстояние и угол схождения оптических осей.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigPairGeometry {
+    pub cam_a: usize,
+    pub cam_b: usize,
+    pub baseline_mm: f64,
+    pub vergence_deg: f64,
+}
+
+/// Вычисляет базовые расстояния (мм) и углы схождения оптических осей (°)
+/// для всех пар камер `0 <= a < b < N` из `RigExtrinsicsExport`.
+pub fn compute_rig_pair_geometries(export: &RigExtrinsicsExport) -> Vec<RigPairGeometry> {
+    let n = export.cam_se3_rig.len();
+    let mut out = Vec::new();
+    if n < 2 {
+        return out;
+    }
+    let poses_rig_cam: Vec<Iso3> = export.cam_se3_rig.iter().map(|iso| iso.inverse()).collect();
+    for (a, pose_a) in poses_rig_cam.iter().enumerate() {
+        let pos_a = pose_a.translation.vector;
+        let axis_a = pose_a.rotation * Vector3::z();
+        for (offset, pose_b) in poses_rig_cam[a + 1..].iter().enumerate() {
+            let b = a + 1 + offset;
+            let pos_b = pose_b.translation.vector;
+            let axis_b = pose_b.rotation * Vector3::z();
+            let baseline_mm = (pos_a - pos_b).norm();
+            let cos_angle = axis_a.dot(&axis_b).clamp(-1.0, 1.0);
+            let vergence_deg = cos_angle.acos().to_degrees();
+            out.push(RigPairGeometry {
+                cam_a: a,
+                cam_b: b,
+                baseline_mm,
+                vergence_deg,
+            });
+        }
+    }
+    out
 }
 
 /// Оценка на отложенной части видов (holdout).
@@ -907,13 +957,11 @@ fn coverage_stats(
     views: &[CorrespondenceView],
     width: f64,
     height: f64,
-) -> (f64, f64, f64) {
+) -> (f64, f64, f64, Vec<u32>) {
     if width <= 0.0 || height <= 0.0 {
-        return (0.0, 0.0, 0.0);
+        return (0.0, 0.0, 0.0, Vec::new());
     }
-    const GRID_COLS: usize = 8;
-    const GRID_ROWS: usize = 6;
-    let mut occupied = [false; GRID_COLS * GRID_ROWS];
+    let mut counts = vec![0u32; COVERAGE_GRID_COLS * COVERAGE_GRID_ROWS];
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
@@ -929,27 +977,29 @@ fn coverage_stats(
             {
                 continue;
             }
-            let col = (((point.x / width) * GRID_COLS as f64).floor() as usize)
-                .min(GRID_COLS - 1);
-            let row = (((point.y / height) * GRID_ROWS as f64).floor() as usize)
-                .min(GRID_ROWS - 1);
-            occupied[row * GRID_COLS + col] = true;
+            let col = (((point.x / width) * COVERAGE_GRID_COLS as f64).floor() as usize)
+                .min(COVERAGE_GRID_COLS - 1);
+            let row = (((point.y / height) * COVERAGE_GRID_ROWS as f64).floor() as usize)
+                .min(COVERAGE_GRID_ROWS - 1);
+            counts[row * COVERAGE_GRID_COLS + col] =
+                counts[row * COVERAGE_GRID_COLS + col].saturating_add(1);
             min_x = min_x.min(point.x);
             max_x = max_x.max(point.x);
             min_y = min_y.min(point.y);
             max_y = max_y.max(point.y);
         }
     }
-    let filled = occupied.iter().filter(|cell| **cell).count() as f64;
-    let coverage = filled / (GRID_COLS * GRID_ROWS) as f64;
+    let filled = counts.iter().filter(|&&c| c > 0).count() as f64;
+    let coverage = filled / (COVERAGE_GRID_COLS * COVERAGE_GRID_ROWS) as f64;
     if min_x.is_finite() {
         (
             coverage,
             ((max_x - min_x) / width).clamp(0.0, 1.0),
             ((max_y - min_y) / height).clamp(0.0, 1.0),
+            counts,
         )
     } else {
-        (coverage, 0.0, 0.0)
+        (coverage, 0.0, 0.0, counts)
     }
 }
 
@@ -1058,7 +1108,7 @@ pub fn evaluate_calibration_quality(
     };
     let reproj_message = match &rig_reproj {
         Some(reproj) => format!(
-            "p95={:.3} px, median={:.3} px, max={:.3} px (n={})",
+            "p95={:.3} px, median={:.3} px, max={:.3} px (n={}, порог: >1.0 предупреждение, >3.0 брак)",
             reproj.p95, reproj.median, reproj.max, reproj.count
         ),
         None => "нет данных репроекции рига".to_owned(),
@@ -1096,9 +1146,9 @@ pub fn evaluate_calibration_quality(
             }
             None => true,
         };
-        let (coverage_fraction, bbox_coverage_x, bbox_coverage_y) = match frame {
+        let (coverage_fraction, bbox_coverage_x, bbox_coverage_y, coverage_grid) = match frame {
             Some((width, height)) => coverage_stats(camera_views, width, height),
-            None => (0.0, 0.0, 0.0),
+            None => (0.0, 0.0, 0.0, Vec::new()),
         };
         let camera_reproj = per_camera_errors
             .get(camera_index)
@@ -1133,8 +1183,10 @@ pub fn evaluate_calibration_quality(
                 format!("Покрытие кадра (камера {camera_index})"),
                 coverage_status,
                 format!(
-                    "занято {:.1}% ячеек сетки 8x6 (bbox {:.1}% x {:.1}%)",
+                    "занято {:.1}% ячеек сетки {}x{} (bbox {:.1}% x {:.1}%)",
                     coverage_fraction * 100.0,
+                    COVERAGE_GRID_COLS,
+                    COVERAGE_GRID_ROWS,
                     bbox_coverage_x * 100.0,
                     bbox_coverage_y * 100.0
                 ),
@@ -1154,6 +1206,7 @@ pub fn evaluate_calibration_quality(
             coverage_fraction,
             bbox_coverage_x,
             bbox_coverage_y,
+            coverage_grid,
         });
     }
 
@@ -1178,7 +1231,7 @@ pub fn evaluate_calibration_quality(
                 (
                     holdout_status,
                     format!(
-                        "p95={:.3} px (риг {:.3} px); train={}, holdout={}, оценено={}",
+                        "p95={:.3} px (риг {:.3} px); train={}, holdout={}, оценено={} (порог: >1.5 пред., >3.0 брак)",
                         reproj.p95,
                         rig_p95,
                         holdout.train_views,
@@ -1221,7 +1274,7 @@ pub fn evaluate_calibration_quality(
             metrology_status,
             format!(
                 "bias {:+.4} мм ({:.2}%), |ошибка| median {:.4} / p95 {:.4} мм ({:.2}%), \
-                 плоскостность RMS {:.4} мм (номинал {:.3} мм, рёбер {})",
+                 плоскостность RMS {:.4} мм (номинал {:.3} мм, рёбер {}, порог bias: >0.3% пред., >1.0% брак)",
                 metrology.step_bias_mm,
                 bias_rel_pct,
                 metrology.step_abs_error_median_mm,
@@ -1432,6 +1485,7 @@ per_cam_reproj_errors: [0.0, 0.0, 0.0]
             created_unix_sec: 0,
             target_summary: "ChArUco 11x8, square=20 mm, DICT_6X6_100".to_owned(),
             square_size_mm: 20.0,
+            board_size_mm: Some([160.0, 220.0]),
             frame_step: 5,
             cameras: vec![camera_meta(0, width, height), camera_meta(1, width, height)],
         }
@@ -1854,5 +1908,44 @@ metadata:
             .expect_err("Scheimpflug в bundle должен отклоняться");
         assert!(err.to_string().contains("Scheimpflug"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rig_pair_geometry_computes_baseline_and_vergence() {
+        let mut export = synthetic_export(100.0, 640.0, 400.0);
+        // Камера 0 в начале координат, смотрит по +Z.
+        // Камера 1 в точке (100, 0, 0) в СК рига, повёрнута на 30° вокруг Y к оси камеры 0.
+        let rot_rig_cam1 = Rotation3::from_axis_angle(&Vector3::y_axis(), (-30.0f64).to_radians());
+        let pose_rig_cam1 = Iso3::from_parts(
+            Translation3::new(100.0, 0.0, 0.0),
+            UnitQuaternion::from_rotation_matrix(&rot_rig_cam1),
+        );
+        export.cam_se3_rig[0] = Iso3::identity();
+        export.cam_se3_rig[1] = pose_rig_cam1.inverse();
+
+        let pairs = compute_rig_pair_geometries(&export);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].cam_a, 0);
+        assert_eq!(pairs[0].cam_b, 1);
+        assert!((pairs[0].baseline_mm - 100.0).abs() < 1e-6);
+        assert!((pairs[0].vergence_deg - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn coverage_grid_counts_cells_and_ignores_oob_and_nan() {
+        let view = make_view(
+            &vec![Point3::origin(); 4],
+            &[
+                Point2::new(10.0, 10.0),      // ячейка (0, 0)
+                Point2::new(20.0, 15.0),      // ячейка (0, 0)
+                Point2::new(799.0, 599.0),    // ячейка (7, 5)
+                Point2::new(f64::NAN, 10.0),  // игнорируется
+            ],
+        );
+        let (frac, _, _, grid) = coverage_stats(&[view], 800.0, 600.0);
+        assert_eq!(grid.len(), COVERAGE_GRID_COLS * COVERAGE_GRID_ROWS);
+        assert_eq!(grid[0], 2);
+        assert_eq!(grid[COVERAGE_GRID_COLS * COVERAGE_GRID_ROWS - 1], 1);
+        assert!((frac - 2.0 / 48.0).abs() < 1e-9);
     }
 }
