@@ -1,16 +1,23 @@
 [package]
-name = "reconstruction_app"
-version = "0.1.0"
+name = "forma-veridica"
+version = "0.2.0"
 edition = "2024"
+
+[[bin]]
+name = "forma-veridica"
+path = "src/main.rs"
 
 [dependencies]
 lib_cv = { path = "../lib_cv" }
-lib_ui = { path = "../lib_ui" }
 lib_pipeline = { path = "../lib_pipeline" }
+lib_ui = { path = "../lib_ui" }
 log = { workspace = true }
 env_logger = { workspace = true }
 eframe = { workspace = true }
 serde = { workspace = true }
+serde_yml = { workspace = true }
 rfd = { workspace = true }
-vision-calibration = { workspace = true }
+calib-targets = { workspace = true }
+image = { workspace = true }
+nalgebra = { workspace = true }
 clap = { workspace = true }

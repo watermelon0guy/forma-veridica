@@ -1,11 +1,9 @@
 [workspace]
 members = [
-    "calibration_app",
-    "cloud_viewer",
+    "app",
     "lib_cv",
     "lib_ui",
     "lib_pipeline",
-    "reconstruction_app",
 ]
 resolver = "2"
 

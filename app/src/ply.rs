@@ -1,5 +1,6 @@
-//! Чтение облаков, которые пишет пайплайн (`lib_cv::reconstruction::save_point_cloud`):
-//! ASCII PLY с полями `x y z [red green blue] confidence`.
+//! Чтение облаков `frame_*.ply` пайплайна реконструкции:
+//! ASCII PLY с полями `x y z [red green blue] [confidence] [sigma_3d_mm] [track_id]`
+//! и комментариями `comment sample N`, `comment pts_micros T`.
 //!
 //! Битый или пустой файл — это ошибка кадра, а не повод падать всей программе.
 
@@ -9,9 +10,13 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone)]
 pub struct Frame {
+    pub sample_comment: Option<u64>,
+    pub pts_micros_comment: Option<i64>,
     pub points: Vec<[f32; 3]>,
     pub colors: Vec<[u8; 3]>,
     pub confidence: Vec<f32>,
+    pub sigma_3d_mm: Vec<Option<f32>>,
+    pub track_ids: Vec<Option<u64>>,
 }
 
 pub fn parse_ascii_ply(text: &str) -> Result<Frame, String> {
@@ -21,14 +26,23 @@ pub fn parse_ascii_ply(text: &str) -> Result<Frame, String> {
     }
     let mut vertex_count: Option<usize> = None;
     let mut properties: Vec<String> = Vec::new();
-    // Элементы до вершин пришлось бы пропускать по строкам; пайплайн их не пишет.
+    let mut sample_comment: Option<u64> = None;
+    let mut pts_micros_comment: Option<i64> = None;
     let mut in_vertex = false;
     let mut header_done = false;
     for line in lines.by_ref() {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["format", "ascii", ..] => {}
-            ["format", other, ..] => return Err(format!("формат {other} не поддерживается, только ascii")),
+            ["format", other, ..] => {
+                return Err(format!("формат {other} не поддерживается, только ascii"));
+            }
+            ["comment", "sample", v] => {
+                sample_comment = v.parse().ok();
+            }
+            ["comment", "pts_micros", v] => {
+                pts_micros_comment = v.parse().ok();
+            }
             ["element", "vertex", n] => {
                 vertex_count = Some(n.parse().map_err(|_| format!("число вершин {n}"))?);
                 in_vertex = true;
@@ -55,27 +69,64 @@ pub fn parse_ascii_ply(text: &str) -> Result<Frame, String> {
         _ => None,
     };
     let ic = index("confidence");
+    let isigma = index("sigma_3d_mm");
+    let itrack = index("track_id");
 
+    // Ограничиваем предварительное выделение памяти защитой от битых заголовков.
+    let cap = count.min(2_000_000);
     let mut frame = Frame {
-        points: Vec::with_capacity(count),
-        colors: Vec::with_capacity(count),
-        confidence: Vec::with_capacity(count),
+        sample_comment,
+        pts_micros_comment,
+        points: Vec::with_capacity(cap),
+        colors: Vec::with_capacity(cap),
+        confidence: Vec::with_capacity(cap),
+        sigma_3d_mm: Vec::with_capacity(cap),
+        track_ids: Vec::with_capacity(cap),
     };
     for (row, line) in lines.take(count).enumerate() {
-        let values: Vec<f32> = line
-            .split_whitespace()
-            .map(|v| v.parse::<f32>())
-            .collect::<Result<_, _>>()
-            .map_err(|_| format!("вершина {row}: не число"))?;
-        if values.len() < properties.len() {
-            return Err(format!("вершина {row}: {} значений вместо {}", values.len(), properties.len()));
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < properties.len() {
+            return Err(format!(
+                "вершина {row}: {} значений вместо {}",
+                tokens.len(),
+                properties.len()
+            ));
         }
-        frame.points.push([values[ix], values[iy], values[iz]]);
+        let parse_f32 = |idx: usize| -> Result<f32, String> {
+            tokens[idx]
+                .parse::<f32>()
+                .map_err(|_| format!("вершина {row}: не число"))
+        };
+        let x = parse_f32(ix)?;
+        let y = parse_f32(iy)?;
+        let z = parse_f32(iz)?;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(format!("вершина {row}: некорректная координата (NaN/inf)"));
+        }
+        frame.points.push([x, y, z]);
         frame.colors.push(match rgb {
-            Some([r, g, b]) => [values[r] as u8, values[g] as u8, values[b] as u8],
+            Some([r, g, b]) => [parse_f32(r)? as u8, parse_f32(g)? as u8, parse_f32(b)? as u8],
             None => [200, 200, 200],
         });
-        frame.confidence.push(ic.map_or(1.0, |i| values[i]));
+        let conf = match ic {
+            Some(i) => parse_f32(i)?,
+            None => 1.0,
+        };
+        if !conf.is_finite() {
+            return Err(format!("вершина {row}: некорректная уверенность (NaN/inf)"));
+        }
+        frame.confidence.push(conf);
+        frame.sigma_3d_mm.push(match isigma {
+            Some(i) => {
+                let s = parse_f32(i)?;
+                (s.is_finite() && s >= 0.0).then_some(s)
+            }
+            None => None,
+        });
+        frame.track_ids.push(match itrack {
+            Some(i) => tokens[i].parse::<u64>().ok(),
+            None => None,
+        });
     }
     if frame.points.len() != count {
         return Err(format!("вершин {} вместо {count}", frame.points.len()));
@@ -89,7 +140,7 @@ pub fn load_frame(path: &Path) -> Result<Frame, String> {
 }
 
 /// Номер кадра из имени `frame_0123.ply`.
-fn frame_number(path: &Path) -> Option<u64> {
+pub fn frame_number(path: &Path) -> Option<u64> {
     path.file_stem()?.to_str()?.strip_prefix("frame_")?.parse().ok()
 }
 
@@ -107,7 +158,11 @@ pub fn list_frames(dir: &Path) -> Result<Vec<(u64, PathBuf)>, String> {
     if numbered.is_empty() {
         let mut plain = ply;
         plain.sort();
-        numbered = plain.into_iter().enumerate().map(|(i, p)| (i as u64, p)).collect();
+        numbered = plain
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (i as u64, p))
+            .collect();
     }
     numbered.sort_by_key(|(n, _)| *n);
     if numbered.is_empty() {
@@ -137,6 +192,7 @@ pub fn load_sample_times(dir: &Path) -> HashMap<u64, f64> {
         let parts: Vec<&str> = line.split(',').collect();
         if let (Some(s), Some(p)) = (parts.get(is), parts.get(ip))
             && let (Ok(s), Ok(p)) = (s.parse::<u64>(), p.parse::<i64>())
+            && p >= 0
         {
             times.entry(s).or_insert(p as f64 / 1e6);
         }
@@ -191,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_cloud_with_track_id_and_comments() {
+    fn reads_cloud_with_sigma_track_id_and_comments() {
         let text = "\
 ply
 format ascii 1.0
@@ -205,13 +261,18 @@ property uchar red
 property uchar green
 property uchar blue
 property float confidence
+property float sigma_3d_mm
 property uint track_id
 end_header
-1.5 -2.5 145.0 10 20 30 0.9 42
+1.5 -2.5 145.0 10 20 30 0.9 0.024 42
 ";
-        let frame = parse_ascii_ply(text).expect("PLY с track_id должен читаться");
+        let frame = parse_ascii_ply(text).expect("PLY с sigma_3d_mm и track_id должен читаться");
+        assert_eq!(frame.sample_comment, Some(7));
+        assert_eq!(frame.pts_micros_comment, Some(1_234_567));
         assert_eq!(frame.points, vec![[1.5, -2.5, 145.0]]);
         assert_eq!(frame.colors, vec![[10, 20, 30]]);
         assert_eq!(frame.confidence, vec![0.9]);
+        assert_eq!(frame.sigma_3d_mm, vec![Some(0.024)]);
+        assert_eq!(frame.track_ids, vec![Some(42)]);
     }
 }
