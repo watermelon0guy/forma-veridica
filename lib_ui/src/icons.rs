@@ -374,23 +374,21 @@ pub fn icon_button(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let enabled = ui.is_enabled();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let hovered = enabled && response.hovered();
         let fill = if !enabled {
             p.bg_panel
+        } else if pressed {
+            p.bg_active
         } else if active {
             p.accent_soft
-        } else if response.is_pointer_button_down_on() {
-            p.bg_active
-        } else if response.hovered() {
+        } else if hovered {
             p.bg_hover
         } else {
             p.bg_input
         };
-        let border = if !enabled {
-            p.border_subtle
-        } else if active {
+        let border = if enabled && (pressed || active || hovered) {
             p.accent
-        } else if response.hovered() {
-            p.border_strong
         } else {
             p.border_subtle
         };
@@ -411,6 +409,11 @@ pub fn icon_button(
         );
         paint_icon(painter, rect.shrink(4.0), icon, fg);
     }
+    let response = if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     response.on_hover_text(tooltip)
 }
 
@@ -423,22 +426,25 @@ pub fn toggle_chip_icon(
     label: &str,
 ) -> Response {
     let selected = *value;
+    let enabled = ui.is_enabled();
     let font = if selected {
         font_semibold(12.0)
     } else {
         egui::FontId::proportional(12.0)
     };
-    let fg = if selected {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
     let measure_w = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font_semibold(12.0), fg)
+        .layout_no_wrap(
+            label.to_owned(),
+            font_semibold(12.0),
+            Color32::PLACEHOLDER,
+        )
         .size()
         .x;
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    // Цвет текста применяем при отрисовке, иначе он запекается в galley.
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
     let desired = vec2(measure_w + 32.0, 26.0);
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
     if response.clicked() {
@@ -447,41 +453,59 @@ pub fn toggle_chip_icon(
     }
     if ui.is_rect_visible(rect) {
         let active = *value;
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let hovered = enabled && response.hovered();
         let painter = ui.painter();
-        let fill = if active {
-            p.accent_soft
-        } else if response.hovered() {
-            p.bg_hover
+        if pressed {
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.bg_active,
+                Stroke::new(1.0, p.accent),
+                StrokeKind::Inside,
+            );
+        } else if active {
+            // На hover активного чипа подкладываем bg_hover под полупрозрачный accent_soft.
+            if hovered {
+                painter.rect_filled(rect, CornerRadius::ZERO, p.bg_hover);
+            }
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.accent_soft,
+                Stroke::new(1.0, p.accent),
+                StrokeKind::Inside,
+            );
+        } else if hovered {
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.bg_hover,
+                Stroke::new(1.0, p.accent),
+                StrokeKind::Inside,
+            );
         } else {
-            p.bg_card
-        };
-        let border = if active {
-            p.accent
-        } else if response.hovered() {
-            p.border_strong
-        } else {
-            p.border_subtle
-        };
-        painter.rect(
-            rect,
-            CornerRadius::ZERO,
-            fill,
-            Stroke::new(1.0, border),
-            StrokeKind::Inside,
-        );
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.bg_card,
+                Stroke::new(1.0, p.border_subtle),
+                StrokeKind::Inside,
+            );
+        }
         let icon_rect = Rect::from_center_size(
             pos2(rect.left() + 13.0, rect.center().y),
             Vec2::splat(13.0),
         );
         let icon_color = if active {
             p.accent
-        } else if response.hovered() {
+        } else if hovered || pressed {
             p.text_primary
         } else {
             p.text_secondary
         };
         paint_icon(painter, icon_rect, icon, icon_color);
-        let text_color = if active || response.hovered() {
+        let text_color = if active || hovered || pressed {
             p.text_primary
         } else {
             p.text_secondary
@@ -492,29 +516,50 @@ pub fn toggle_chip_icon(
         );
         painter.galley(text_pos, galley, text_color);
     }
-    response
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// Компактная «прозрачная» кнопка-иконка без фоновой заливки в покое (для списков и шапок).
 pub fn ghost_icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tooltip: &str) -> Response {
     let size = Vec2::splat(24.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        if response.hovered() || response.is_pointer_button_down_on() {
-            let fill = if response.is_pointer_button_down_on() {
-                p.bg_active
-            } else {
-                p.bg_hover
-            };
-            painter.rect_filled(rect, CornerRadius::ZERO, fill);
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let hovered = enabled && response.hovered();
+        if pressed {
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.bg_active,
+                Stroke::new(1.0, p.accent),
+                StrokeKind::Inside,
+            );
+        } else if hovered {
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.bg_hover,
+                Stroke::new(1.0, p.border_strong),
+                StrokeKind::Inside,
+            );
         }
-        let fg = if response.hovered() {
+        let fg = if hovered || pressed {
             p.text_primary
         } else {
             p.text_secondary
         };
         paint_icon(painter, rect.shrink(4.0), icon, fg);
     }
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     response.on_hover_text(tooltip)
 }

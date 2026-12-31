@@ -5,7 +5,8 @@
 //! - `forma-veridica [path]` — GUI (опционально открывает папку проекта, YAML или каталог PLY);
 //! - `forma-veridica calibrate <config.yaml> <output.yaml>` — headless калибровка;
 //! - `forma-veridica reconstruct <config.yaml> <output_dir>` — headless реконструкция;
-//! - `forma-veridica view <dir> [options]` — GUI сразу на вкладке 3D-просмотра.
+//! - `forma-veridica view <dir> [options]` - GUI сразу на вкладке 3D-просмотра;
+//! - `forma-veridica update [--check] [--url <URL>] [-y|--yes]` - проверка/установка обновлений (при фиче `self-update`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,6 +21,8 @@ use lib_pipeline::runner::{
 
 mod ply;
 mod prefs;
+#[cfg(feature = "self-update")]
+pub(crate) mod updater;
 mod studio;
 mod tabs;
 
@@ -82,6 +85,19 @@ enum Commands {
         #[arg(long, default_value_t = 1.0)]
         video_step: f64,
     },
+    /// Проверить или установить обновление приложения
+    #[cfg(feature = "self-update")]
+    Update {
+        /// Только проверить наличие новой версии без установки
+        #[arg(long)]
+        check: bool,
+        /// URL манифеста обновлений (перекрывает FORMA_VERIDICA_UPDATE_URL)
+        #[arg(long)]
+        url: Option<String>,
+        /// Установить обновление без интерактивного подтверждения
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -127,6 +143,8 @@ fn main() -> ExitCode {
             }),
         })
         .map_err(Into::into),
+        #[cfg(feature = "self-update")]
+        Some(Commands::Update { check, url, yes }) => run_update_cli(check, url, yes),
         None => run_gui(StartupAction {
             open_path: cli.path,
             viewer: None,
@@ -226,6 +244,167 @@ fn run_reconstruct_cli(
     Ok(())
 }
 
+#[cfg(feature = "self-update")]
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI-последовательность: ESC '[' <параметры> <финальный байт 0x40..=0x7E>.
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC-последовательность: ESC ']' ... (BEL или ST = ESC '\').
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "self-update")]
+fn run_update_cli(
+    check: bool,
+    url_override: Option<String>,
+    yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_url = match url_override {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("Передан пустой --url для манифеста обновлений".into());
+            }
+            trimmed.to_owned()
+        }
+        None => updater::configured_manifest_url().ok_or_else(|| {
+            format!(
+                "URL манифеста обновлений не задан. Передайте --url <URL> или установите переменную окружения {}.",
+                updater::UPDATE_URL_ENV
+            )
+        })?,
+    };
+
+    let info = match updater::check_for_update(&manifest_url)? {
+        updater::CheckOutcome::UpToDate { current, latest } => {
+            println!("Установлена актуальная версия {current} (доступная: {latest}).");
+            return Ok(());
+        }
+        updater::CheckOutcome::Available(info) => info,
+    };
+
+    println!(
+        "Доступно обновление: {} -> {}",
+        info.current_version, info.latest_version
+    );
+    if let Some(size) = info.compressed_size {
+        println!("Размер загрузки: {}", updater::format_bytes(size));
+    }
+    if let Some(url) = &info.release_url {
+        println!("Страница релиза: {url}");
+    }
+    if let Some(notes) = &info.notes {
+        let clean_notes = sanitize_terminal_text(notes);
+        if !clean_notes.trim().is_empty() {
+            println!("\nЧто нового:\n{clean_notes}");
+        }
+    }
+
+    if check {
+        return Ok(());
+    }
+
+    if !yes {
+        use std::io::{IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            return Err(
+                "Передайте флаг --yes для установки без интерактивного подтверждения".into(),
+            );
+        }
+        print!("Установить обновление v{}? [y/N]: ", info.latest_version);
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        let read_bytes = std::io::stdin().read_line(&mut answer)?;
+        if read_bytes == 0 {
+            println!();
+        }
+        let normalized = answer.trim().to_lowercase();
+        if !matches!(normalized.as_str(), "y" | "yes" | "д" | "да") {
+            println!("Обновление отменено.");
+            return Ok(());
+        }
+    }
+
+    let cancel = AtomicBool::new(false);
+    let mut last_percent_step = 0u8;
+    let mut last_mib_step = 0u64;
+    const TWO_MIB: u64 = 2 * 1024 * 1024;
+
+    let install_res = updater::download_and_install(&info, &cancel, |progress| {
+        if let Some(total) = progress.total_bytes
+            && total > 0
+        {
+            let pct = ((progress.downloaded_bytes.saturating_mul(100)) / total).min(100) as u8;
+            let step = pct / 10;
+            if step > last_percent_step {
+                last_percent_step = step;
+                eprintln!(
+                    "Загрузка: {}% ({} / {})",
+                    step * 10,
+                    updater::format_bytes(progress.downloaded_bytes),
+                    updater::format_bytes(total)
+                );
+            }
+        } else {
+            let step = progress.downloaded_bytes / TWO_MIB;
+            if step > last_mib_step {
+                last_mib_step = step;
+                eprintln!("Загружено: {}", updater::format_bytes(progress.downloaded_bytes));
+            }
+        }
+    });
+
+    if let Err(err) = install_res {
+        if err.is_permission_denied() {
+            let mut msg = format!(
+                "{err}\nПодсказка: каталог приложения недоступен для записи - скачайте и установите обновление вручную."
+            );
+            if let Some(url) = &info.release_url {
+                msg.push_str(&format!("\nСтраница релиза: {url}"));
+            }
+            return Err(msg.into());
+        }
+        return Err(err.into());
+    }
+
+    println!(
+        "Обновление до версии {} установлено. Перезапустите forma-veridica.",
+        info.latest_version
+    );
+    Ok(())
+}
+
 /// N19: проверяет путь вывода до запуска калибровки, чтобы не потерять
 /// результат после долгого прогона из-за отсутствующего каталога.
 fn validate_cli_output_path(path: &Path) -> Result<(), String> {
@@ -316,6 +495,17 @@ mod tests {
         let gui = Cli::try_parse_from(["forma-veridica", "./my_project"]).expect("parse gui path");
         assert!(gui.command.is_none());
         assert_eq!(gui.path, Some(PathBuf::from("./my_project")));
+
+        // Разделитель `--` гарантирует открытие пути в GUI, а не разбор как флаг или подкоманду.
+        let dash_path = Cli::try_parse_from(["forma-veridica", "--", "-weird-project"])
+            .expect("parse dashed path after --");
+        assert!(dash_path.command.is_none());
+        assert_eq!(dash_path.path, Some(PathBuf::from("-weird-project")));
+
+        let update_dir = Cli::try_parse_from(["forma-veridica", "--", "update"])
+            .expect("parse 'update' path after --");
+        assert!(update_dir.command.is_none());
+        assert_eq!(update_dir.path, Some(PathBuf::from("update")));
     }
 
     #[test]
@@ -342,5 +532,58 @@ params:
         cfg.output_dir = base.join("clouds");
         assert!(cfg.validate().is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(feature = "self-update")]
+    #[test]
+    fn cli_parses_update_subcommand_flags_and_defaults() {
+        let parsed = Cli::try_parse_from([
+            "forma-veridica",
+            "update",
+            "--check",
+            "--url",
+            "https://example.com/manifest.json",
+            "-y",
+        ])
+        .expect("parse update with flags");
+        match parsed.command {
+            Some(Commands::Update { check, url, yes }) => {
+                assert!(check);
+                assert_eq!(url.as_deref(), Some("https://example.com/manifest.json"));
+                assert!(yes);
+            }
+            _ => panic!("expected Commands::Update"),
+        }
+
+        let defaults = Cli::try_parse_from(["forma-veridica", "update"]).expect("parse defaults");
+        match defaults.command {
+            Some(Commands::Update { check, url, yes }) => {
+                assert!(!check);
+                assert_eq!(url, None);
+                assert!(!yes);
+            }
+            _ => panic!("expected Commands::Update"),
+        }
+
+        let long_yes = Cli::try_parse_from(["forma-veridica", "update", "--yes"])
+            .expect("parse --yes");
+        assert!(matches!(
+            long_yes.command,
+            Some(Commands::Update {
+                check: false,
+                url: None,
+                yes: true
+            })
+        ));
+    }
+
+    #[cfg(feature = "self-update")]
+    #[test]
+    fn sanitize_terminal_text_strips_escape_and_controls_but_keeps_cyrillic_and_whitespace() {
+        let raw = "\x1b[31mИсправление\x1b[0m\r\n\tСтрока 2\x07\x1b]0;evil\x07 - ОК";
+        let clean = super::sanitize_terminal_text(raw);
+        assert_eq!(clean, "Исправление\n\tСтрока 2 - ОК");
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\r'));
     }
 }

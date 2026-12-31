@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+clap = { workspace = true }
+flate2 = "1.1.9"
+hex = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+time = { version = "0.3.55", features = ["formatting"] }
+toml = "1.2.3"
+url = { workspace = true }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2", "time"] }

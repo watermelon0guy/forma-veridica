@@ -60,6 +60,145 @@ impl ColorMode {
             Self::Displacement => "Смещение |ΔX|",
         }
     }
+
+    /// Пояснение величины и палитры для инспектора.
+    fn meaning(self) -> Option<&'static str> {
+        match self {
+            Self::File => None,
+            Self::Depth => Some("Координата Z в СК камеры 0 · фиолет. → жёлтый"),
+            Self::Sigma3d => Some("Оценка σ_3D триангуляции · синий → красный"),
+            Self::Confidence => Some("Уверенность трека [0..1] · фиолет. → жёлтый"),
+            Self::Displacement => Some("|X(t) - X(t0)| от старта трека · синий → красный"),
+        }
+    }
+}
+
+/// Режим шкалы цвета для числовых раскрасок (`|ΔX|`, `σ_3D`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorScaleMode {
+    /// Единая шкала по всей загруженной последовательности.
+    #[default]
+    AllFrames,
+    /// Динамическая автошкала по текущему кадру (обновляется при смене кадра).
+    CurrentFrame,
+    /// Ручной диапазон (Мин / Макс).
+    Manual,
+}
+
+impl ColorScaleMode {
+    /// Подпись сегмента переключателя шкалы.
+    fn label(self) -> &'static str {
+        match self {
+            Self::AllFrames => "Все кадры",
+            Self::CurrentFrame => "Кадр",
+            Self::Manual => "Вручную",
+        }
+    }
+
+    /// Подсказка сегмента переключателя шкалы.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::AllFrames => {
+                "Единая шкала по всей записи (0..p98 для |ΔX|, p2..p98 для σ_3D) — цвета сопоставимы между кадрами"
+            }
+            Self::CurrentFrame => {
+                "Автошкала по текущему кадру (p2..p98), обновляется при смене кадра"
+            }
+            Self::Manual => "Зафиксировать пользовательские границы Мин и Макс",
+        }
+    }
+
+    /// Суффикс заголовка колорбара с источником шкалы.
+    fn title_suffix(self) -> &'static str {
+        match self {
+            Self::AllFrames => "все кадры",
+            Self::CurrentFrame => "кадр",
+            Self::Manual => "вручную",
+        }
+    }
+}
+
+/// Минимальный размах шкалы (мм): защита от деления на ноль.
+const SCALE_MIN_SPAN: f32 = 1e-4;
+/// Порог «нулевого» смещения (мм).
+const DISP_ZERO_EPS: f32 = 1e-4;
+/// Минимальный прирост числа загруженных кадров для пересчёта глобальной шкалы.
+const SCALE_RELOAD_STRIDE_FRAMES: usize = 64;
+/// Число равномерно выбранных кадров для единой шкалы.
+const SCALE_SAMPLE_FRAMES: usize = 256;
+/// Число точек, берущихся из одного выбранного кадра.
+const SCALE_SAMPLE_FRAME_POINTS: usize = 256;
+
+/// Число знаков после запятой для шкалы с характерным масштабом `scale` (мм).
+fn scale_decimals(scale: f32) -> usize {
+    if scale < 0.01 {
+        4
+    } else if scale < 0.1 {
+        3
+    } else if scale < 10.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Значение границы шкалы без `-0.0`, почти нуля и не-finite значений.
+fn clean_scale_value(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() < 1e-9 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Подпись значения шкалы в мм с адаптивной точностью.
+fn format_scale_mm(v: f32) -> String {
+    let v = clean_scale_value(v);
+    if v == 0.0 {
+        return "0".to_owned();
+    }
+    let decimals = scale_decimals(v.abs());
+    format!("{v:.decimals$}")
+}
+
+/// Число знаков после запятой, чтобы различить границы с размахом `span`:
+/// например, `span = 0.05` даёт 2 знака (`10.00` / `10.05`).
+fn scale_pair_decimals(span: f32) -> usize {
+    if !span.is_finite() || span <= 0.0 {
+        return 1;
+    }
+    let decimals = (-span.log10()).ceil();
+    (decimals as i32).clamp(1, 6) as usize
+}
+
+/// Подписи нижней и верхней границ шкалы (мм) с согласованным числом знаков.
+fn format_scale_pair(lo: f32, hi: f32) -> (String, String) {
+    let lo = clean_scale_value(lo);
+    let hi = clean_scale_value(hi);
+    let span = (hi - lo).abs();
+    let decimals = if span < 1e-6 {
+        scale_decimals(lo.abs().max(hi.abs()))
+    } else {
+        scale_pair_decimals(span)
+    };
+    let fmt = |v: f32| {
+        if v == 0.0 {
+            "0".to_owned()
+        } else {
+            format!("{v:.decimals$}")
+        }
+    };
+    (fmt(lo), fmt(hi))
+}
+
+/// Приводит ручные границы шкалы к допустимому виду: `lo >= 0`, `hi >= lo + 1e-4`.
+fn normalize_manual_scale(range: &mut (f32, f32)) {
+    if !range.0.is_finite() || range.0 < 0.0 {
+        range.0 = 0.0;
+    }
+    if !range.1.is_finite() || range.1 < range.0 + SCALE_MIN_SPAN {
+        range.1 = range.0 + SCALE_MIN_SPAN;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +246,8 @@ pub struct ViewerTab {
 
     /// Самая ранняя известная 3D-позиция трека: `track_id -> (frame_idx, [x, y, z])`.
     anchor_by_track: HashMap<u64, (usize, [f32; 3])>,
+    /// Поколение якорей: растёт, когда трек получает более ранний якорный кадр.
+    anchor_generation: u64,
     /// Полная история треков для отрисовки 3D-траекторий: `track_id -> Vec<(frame_idx, [x, y, z])>`.
     track_history: HashMap<u64, Vec<(usize, [f32; 3])>>,
     /// Треки, получившие новые точки и требующие инкрементальной сортировки.
@@ -126,7 +267,20 @@ pub struct ViewerTab {
     pub depth_range: (f32, f32),
     pub sigma_range: (f32, f32),
     pub disp_range: (f32, f32),
-    disp_range_calibrated: bool,
+    pub disp_scale_mode: ColorScaleMode,
+    pub sigma_scale_mode: ColorScaleMode,
+    /// Ключ кэша единой шкалы |ΔX|: (загружено кадров, загрузка завершена, поколение якорей).
+    disp_all_cache: Option<(usize, bool, u64)>,
+    /// Есть ли ненулевой сигнал в единой шкале |ΔX| (иначе пересчитываем заново).
+    disp_all_has_signal: bool,
+    /// Ключ кэша единой шкалы σ_3D: (загружено кадров, загрузка завершена).
+    sigma_all_cache: Option<(usize, bool)>,
+    /// Есть ли сигнал σ_3D в единой шкале (иначе пересчитываем заново).
+    sigma_all_has_signal: bool,
+    /// Ключ кэша автошкалы |ΔX| кадра: (кадр, кадр загружен, поколение якорей).
+    disp_frame_cache: Option<(usize, bool, u64)>,
+    /// Ключ кэша автошкалы σ_3D кадра: (кадр, кадр загружен).
+    sigma_frame_cache: Option<(usize, bool)>,
     pub show_axes: bool,
     pub show_grid: bool,
     pub show_all_trails: bool,
@@ -161,6 +315,7 @@ impl Default for ViewerTab {
             times: HashMap::new(),
             summary: None,
             anchor_by_track: HashMap::new(),
+            anchor_generation: 0,
             track_history: HashMap::new(),
             dirty_tracks: HashSet::new(),
             current: 0,
@@ -176,7 +331,14 @@ impl Default for ViewerTab {
             depth_range: (0.0, 1.0),
             sigma_range: (0.0, 0.1),
             disp_range: (0.0, 1.0),
-            disp_range_calibrated: false,
+            disp_scale_mode: ColorScaleMode::AllFrames,
+            sigma_scale_mode: ColorScaleMode::AllFrames,
+            disp_all_cache: None,
+            disp_all_has_signal: false,
+            sigma_all_cache: None,
+            sigma_all_has_signal: false,
+            disp_frame_cache: None,
+            sigma_frame_cache: None,
             show_axes: true,
             show_grid: true,
             show_all_trails: false,
@@ -305,6 +467,7 @@ impl ViewerTab {
         self.times.clear();
         self.summary = None;
         self.anchor_by_track.clear();
+        self.anchor_generation = 0;
         self.track_history.clear();
         self.dirty_tracks.clear();
         self.selected = None;
@@ -313,7 +476,14 @@ impl ViewerTab {
         self.camera = None;
         self.sigma_range = (0.0, 0.1);
         self.disp_range = (0.0, 1.0);
-        self.disp_range_calibrated = false;
+        self.disp_scale_mode = ColorScaleMode::AllFrames;
+        self.sigma_scale_mode = ColorScaleMode::AllFrames;
+        self.disp_all_cache = None;
+        self.disp_all_has_signal = false;
+        self.sigma_all_cache = None;
+        self.sigma_all_has_signal = false;
+        self.disp_frame_cache = None;
+        self.sigma_frame_cache = None;
         self.error = None;
 
         let (tx, rx) = channel();
@@ -453,6 +623,7 @@ impl ViewerTab {
     }
 
     fn index_loaded_frame(&mut self, frame_idx: usize, f: &PlyFrame) {
+        let mut anchor_moved = false;
         for (pt, tid_opt) in f.points.iter().zip(f.track_ids.iter()) {
             let Some(tid) = *tid_opt else { continue };
             self.anchor_by_track
@@ -461,11 +632,15 @@ impl ViewerTab {
                     if frame_idx < *prev_idx {
                         *prev_idx = frame_idx;
                         *prev_pt = *pt;
+                        anchor_moved = true;
                     }
                 })
                 .or_insert((frame_idx, *pt));
             self.track_history.entry(tid).or_default().push((frame_idx, *pt));
             self.dirty_tracks.insert(tid);
+        }
+        if anchor_moved {
+            self.anchor_generation += 1;
         }
     }
 
@@ -494,7 +669,6 @@ impl ViewerTab {
                     if let Ok(f) = &frame {
                         if self.camera.is_none() && !f.points.is_empty() {
                             self.fit_view(f);
-                            self.recompute_sigma_range(f);
                         }
                         self.index_loaded_frame(i, f);
                     } else if let Err(e) = &frame {
@@ -549,46 +723,252 @@ impl ViewerTab {
         self.scene_radius = max_r2.sqrt().max(30.0);
     }
 
-    fn recompute_sigma_range(&mut self, f: &PlyFrame) {
-        let mut vals: Vec<f32> = f.sigma_3d_mm.iter().copied().flatten().collect();
-        if vals.is_empty() {
-            return;
+    /// Синхронизирует шкалу активной числовой раскраски с режимом и загруженными кадрами.
+    fn sync_active_color_scale(&mut self) {
+        let loaded = self.loaded;
+        let finished = self.rx.is_none();
+        let current_frame_ready = self.current_frame().is_some();
+        match self.color_mode {
+            ColorMode::File | ColorMode::Depth | ColorMode::Confidence => {}
+            ColorMode::Displacement => match self.disp_scale_mode {
+                ColorScaleMode::AllFrames => {
+                    // Автошкала кадра недействительна вне своего режима.
+                    self.disp_frame_cache = None;
+                    if self.disp_all_frames_scale_is_stale(loaded, finished) {
+                        self.recompute_disp_all_frames_range();
+                        self.disp_all_cache = Some((loaded, finished, self.anchor_generation));
+                    }
+                }
+                ColorScaleMode::CurrentFrame => {
+                    self.disp_all_cache = None;
+                    let key = (self.current, current_frame_ready, self.anchor_generation);
+                    if self.disp_frame_cache != Some(key) {
+                        self.recompute_disp_current_range();
+                        self.disp_frame_cache = Some(key);
+                    }
+                }
+                ColorScaleMode::Manual => {
+                    // Ручные границы никогда не перезаписываются автоматически.
+                    self.disp_all_cache = None;
+                    self.disp_frame_cache = None;
+                }
+            },
+            ColorMode::Sigma3d => match self.sigma_scale_mode {
+                ColorScaleMode::AllFrames => {
+                    self.sigma_frame_cache = None;
+                    if Self::all_frames_scale_is_stale(
+                        self.sigma_all_cache,
+                        loaded,
+                        finished,
+                        self.sigma_all_has_signal,
+                    ) {
+                        self.recompute_sigma_all_frames_range();
+                        self.sigma_all_cache = Some((loaded, finished));
+                    }
+                }
+                ColorScaleMode::CurrentFrame => {
+                    self.sigma_all_cache = None;
+                    let key = (self.current, current_frame_ready);
+                    if self.sigma_frame_cache != Some(key) {
+                        self.recompute_sigma_current_range();
+                        self.sigma_frame_cache = Some(key);
+                    }
+                }
+                ColorScaleMode::Manual => {
+                    self.sigma_all_cache = None;
+                    self.sigma_frame_cache = None;
+                }
+            },
         }
-        vals.sort_by(f32::total_cmp);
-        let lo = vals[vals.len() * 2 / 100];
-        let hi = vals[(vals.len() * 98 / 100).min(vals.len() - 1)];
-        self.sigma_range = (lo, hi.max(lo + 1e-4));
     }
 
-    fn recompute_disp_range_from_current(&mut self) {
-        let Some(Ok(f)) = self.current_frame() else {
-            return;
+    /// Устарел ли кэш единой шкалы |ΔX| с учётом поколения якорей.
+    fn disp_all_frames_scale_is_stale(&self, loaded: usize, finished: bool) -> bool {
+        match self.disp_all_cache {
+            Some((cached_loaded, cached_finished, cached_generation))
+                if cached_generation == self.anchor_generation =>
+            {
+                Self::all_frames_scale_is_stale(
+                    Some((cached_loaded, cached_finished)),
+                    loaded,
+                    finished,
+                    self.disp_all_has_signal,
+                )
+            }
+            _ => true,
+        }
+    }
+
+    /// Устарел ли кэш единой шкалы по всем загруженным кадрам.
+    ///
+    /// `has_signal` показывает, что в шкале уже есть данные: пока их нет, шкала
+    /// считается неоткалиброванной и пересчитывается при каждом приросте кадров.
+    fn all_frames_scale_is_stale(
+        cache: Option<(usize, bool)>,
+        loaded: usize,
+        finished: bool,
+        has_signal: bool,
+    ) -> bool {
+        let Some((cached_loaded, cached_finished)) = cache else {
+            return true;
         };
+        if finished {
+            // Завершение загрузки фиксирует итоговую шкалу по всей записи.
+            return !cached_finished || cached_loaded != loaded;
+        }
+        if cached_loaded == loaded {
+            return false;
+        }
+        if cached_loaded > loaded {
+            return true;
+        }
+        loaded.saturating_sub(cached_loaded) >= SCALE_RELOAD_STRIDE_FRAMES || !has_signal
+    }
+
+    /// Равномерно выбирает до `SCALE_SAMPLE_FRAMES` загруженных `Ok`-кадров (первый и
+    /// последний включены) и до `SCALE_SAMPLE_FRAME_POINTS` точек из каждого кадра
+    /// со смещением по номеру кадра.
+    fn sample_all_frames_scale(
+        frames: &[Option<Result<PlyFrame, String>>],
+        mut value_at: impl FnMut(&PlyFrame, usize) -> Option<f32>,
+    ) -> Vec<f32> {
+        let ok_indices: Vec<usize> = frames
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| matches!(slot, Some(Ok(_))).then_some(i))
+            .collect();
+        if ok_indices.is_empty() {
+            return Vec::new();
+        }
+        let frame_count = ok_indices.len();
+        let take_frames = frame_count.min(SCALE_SAMPLE_FRAMES);
+        let mut vals = Vec::with_capacity(take_frames * SCALE_SAMPLE_FRAME_POINTS);
+        for t in 0..take_frames {
+            let pos = if take_frames > 1 {
+                t * (frame_count - 1) / (take_frames - 1)
+            } else {
+                0
+            };
+            let frame_idx = ok_indices[pos];
+            let Some(Ok(f)) = &frames[frame_idx] else {
+                continue;
+            };
+            let n = f.points.len();
+            if n == 0 {
+                continue;
+            }
+            let step = n.div_ceil(SCALE_SAMPLE_FRAME_POINTS).max(1);
+            let offset = (frame_idx * 7) % step;
+            for k in (offset..n).step_by(step).take(SCALE_SAMPLE_FRAME_POINTS) {
+                if let Some(v) = value_at(f, k)
+                    && v.is_finite()
+                {
+                    vals.push(v);
+                }
+            }
+        }
+        vals
+    }
+
+    /// Процентиль отсортированного ряда: индекс `len * percent / 100`.
+    fn percentile_sorted(sorted: &[f32], percent: usize) -> f32 {
+        let idx = (sorted.len() * percent / 100).min(sorted.len() - 1);
+        sorted[idx]
+    }
+
+    /// Единая шкала |ΔX| по всем загруженным кадрам: `0..p98`.
+    fn recompute_disp_all_frames_range(&mut self) {
+        let anchors = &self.anchor_by_track;
+        let vals = Self::sample_all_frames_scale(&self.frames, |f, k| {
+            let tid = f.track_ids.get(k).copied().flatten()?;
+            let (_, p0) = anchors.get(&tid)?;
+            let pt = f.points.get(k)?;
+            Some(Self::displacement_from_anchor(pt, p0))
+        });
+        if vals.is_empty() {
+            self.disp_all_has_signal = false;
+            return;
+        }
+        let mut sorted = vals;
+        sorted.sort_unstable_by(f32::total_cmp);
+        let p98 = Self::percentile_sorted(&sorted, 98);
+        self.disp_all_has_signal = p98 > DISP_ZERO_EPS;
+        self.disp_range = (0.0, p98.max(1e-3));
+    }
+
+    /// Автошкала |ΔX| по текущему кадру: `p2..p98`, нулевой кадр — чистый `0..0.01`.
+    fn recompute_disp_current_range(&mut self) {
         let mut vals: Vec<f32> = Vec::new();
-        for (pt, tid) in f.points.iter().zip(f.track_ids.iter()) {
-            if let Some(d) = self.point_displacement(pt, *tid) {
-                vals.push(d);
+        if let Some(Ok(f)) = self.current_frame() {
+            for (pt, tid) in f.points.iter().zip(f.track_ids.iter()) {
+                if let Some(d) = self.point_displacement(pt, *tid) {
+                    vals.push(d);
+                }
             }
         }
         if vals.is_empty() {
+            self.disp_range = (0.0, 0.01);
             return;
         }
-        vals.sort_by(f32::total_cmp);
-        let lo = vals[vals.len() * 2 / 100];
-        let hi = vals[(vals.len() * 98 / 100).min(vals.len() - 1)];
-        if hi > 1e-4 {
-            self.disp_range = (lo, hi.max(lo + 1e-3));
-            self.disp_range_calibrated = true;
+        vals.sort_unstable_by(f32::total_cmp);
+        let p2 = Self::percentile_sorted(&vals, 2);
+        let p98 = Self::percentile_sorted(&vals, 98);
+        if p98 <= DISP_ZERO_EPS {
+            // Кадр 0: смещения нулевые — не оставляем диапазон с другого кадра.
+            self.disp_range = (0.0, 0.01);
+        } else {
+            let lo = if p2 < DISP_ZERO_EPS { 0.0 } else { p2 };
+            self.disp_range = (lo, p98.max(lo + SCALE_MIN_SPAN));
         }
+    }
+
+    /// Единая шкала σ_3D по всем загруженным кадрам: `p2..p98`.
+    fn recompute_sigma_all_frames_range(&mut self) {
+        let vals = Self::sample_all_frames_scale(&self.frames, |f, k| {
+            f.sigma_3d_mm.get(k).copied().flatten()
+        });
+        if vals.is_empty() {
+            self.sigma_all_has_signal = false;
+            self.sigma_range = (0.0, 0.1);
+            return;
+        }
+        let mut sorted = vals;
+        sorted.sort_unstable_by(f32::total_cmp);
+        let lo = Self::percentile_sorted(&sorted, 2);
+        let hi = Self::percentile_sorted(&sorted, 98);
+        self.sigma_all_has_signal = true;
+        self.sigma_range = (lo, hi.max(lo + SCALE_MIN_SPAN));
+    }
+
+    /// Автошкала σ_3D по текущему кадру: `p2..p98`.
+    fn recompute_sigma_current_range(&mut self) {
+        let vals: Vec<f32> = match self.current_frame() {
+            Some(Ok(f)) => f.sigma_3d_mm.iter().copied().flatten().collect(),
+            _ => Vec::new(),
+        };
+        if vals.is_empty() {
+            self.sigma_range = (0.0, 0.1);
+            return;
+        }
+        let mut sorted = vals;
+        sorted.sort_unstable_by(f32::total_cmp);
+        let lo = Self::percentile_sorted(&sorted, 2);
+        let hi = Self::percentile_sorted(&sorted, 98);
+        self.sigma_range = (lo, hi.max(lo + SCALE_MIN_SPAN));
+    }
+
+    /// Длина смещения точки от её позиции в самом раннем кадре трека.
+    fn displacement_from_anchor(pt: &[f32; 3], p0: &[f32; 3]) -> f32 {
+        let dx = pt[0] - p0[0];
+        let dy = pt[1] - p0[1];
+        let dz = pt[2] - p0[2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
     }
 
     fn point_displacement(&self, pt: &[f32; 3], tid: Option<u64>) -> Option<f32> {
         let tid = tid?;
         let &(_, p0) = self.anchor_by_track.get(&tid)?;
-        let dx = pt[0] - p0[0];
-        let dy = pt[1] - p0[1];
-        let dz = pt[2] - p0[2];
-        Some((dx * dx + dy * dy + dz * dz).sqrt())
+        Some(Self::displacement_from_anchor(pt, &p0))
     }
 
     fn current_frame(&self) -> Option<&Result<PlyFrame, String>> {
@@ -860,37 +1240,31 @@ impl ViewerTab {
                     rect,
                     p,
                     "Глубина Z (мм)",
-                    &format!("{lo:.1}"),
-                    &format!("{hi:.1}"),
+                    &format_scale_mm(lo),
+                    &format_scale_mm(hi),
                     viridis,
                 );
             }
             ColorMode::Sigma3d => {
                 let (lo, hi) = self.sigma_range;
-                draw_colorbar_hud(
-                    painter,
-                    rect,
-                    p,
-                    "Погрешность σ_3D (мм)",
-                    &format!("{lo:.4}"),
-                    &format!("{hi:.4}"),
-                    inferno_like,
+                let (lo_label, hi_label) = format_scale_pair(lo, hi);
+                let title = format!(
+                    "Погрешность σ_3D (мм) · {}",
+                    self.sigma_scale_mode.title_suffix()
                 );
+                draw_colorbar_hud(painter, rect, p, &title, &lo_label, &hi_label, inferno_like);
             }
             ColorMode::Confidence => {
                 draw_colorbar_hud(painter, rect, p, "Уверенность", "0.0", "1.0", viridis);
             }
             ColorMode::Displacement => {
                 let (lo, hi) = self.disp_range;
-                draw_colorbar_hud(
-                    painter,
-                    rect,
-                    p,
-                    "Смещение |ΔX| (мм)",
-                    &format!("{lo:.2}"),
-                    &format!("{hi:.2}"),
-                    inferno_like,
+                let (lo_label, hi_label) = format_scale_pair(lo, hi);
+                let title = format!(
+                    "Смещение |ΔX| (мм) · {}",
+                    self.disp_scale_mode.title_suffix()
                 );
+                draw_colorbar_hud(painter, rect, p, &title, &lo_label, &hi_label, inferno_like);
             }
         }
     }
@@ -906,11 +1280,9 @@ impl ViewerTab {
         self.drain_loader();
         self.handle_keys(ui);
         self.advance_playback(ui);
+        self.sync_active_color_scale();
         self.ensure_video_for_selected_camera(ui.ctx(), toasts);
         self.sync_video(ui.ctx());
-        if self.color_mode == ColorMode::Displacement && !self.disp_range_calibrated {
-            self.recompute_disp_range_from_current();
-        }
 
         if self.frames.is_empty() {
             full_canvas_placeholder(ui, p, 440.0, |ui| {
@@ -1405,6 +1777,61 @@ impl ViewerTab {
         }
     }
 
+    /// Переключатель режима шкалы и поля Мин/Макс для активной числовой раскраски.
+    fn scale_editor_ui(&mut self, ui: &mut Ui, p: &Palette) {
+        let (mode, range, speed) = match self.color_mode {
+            ColorMode::Displacement => (&mut self.disp_scale_mode, &mut self.disp_range, 0.01),
+            ColorMode::Sigma3d => (&mut self.sigma_scale_mode, &mut self.sigma_range, 0.001),
+            _ => return,
+        };
+        let mut mode_changed = false;
+        ui.horizontal(|ui| {
+            ui.label(muted("Шкала", p));
+            segmented_track(ui, p, |ui| {
+                for candidate in [
+                    ColorScaleMode::AllFrames,
+                    ColorScaleMode::CurrentFrame,
+                    ColorScaleMode::Manual,
+                ] {
+                    let selected = *mode == candidate;
+                    let response = segment_button(ui, p, selected, candidate.label())
+                        .on_hover_text(candidate.hint());
+                    if response.clicked() && !selected {
+                        *mode = candidate;
+                        mode_changed = true;
+                    }
+                }
+            });
+        });
+        let mut bounds_edited = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(muted("Мин", p));
+            let lo = ui.add_sized(
+                vec2(72.0, 22.0),
+                egui::DragValue::new(&mut range.0)
+                    .speed(speed)
+                    .suffix(" мм"),
+            );
+            ui.label(muted("Макс", p));
+            let hi = ui.add_sized(
+                vec2(72.0, 22.0),
+                egui::DragValue::new(&mut range.1)
+                    .speed(speed)
+                    .suffix(" мм"),
+            );
+            bounds_edited = lo.changed() || hi.changed();
+        });
+        if bounds_edited {
+            // Ручная правка границ автоматически фиксирует режим «Вручную».
+            *mode = ColorScaleMode::Manual;
+            normalize_manual_scale(range);
+        }
+        if mode_changed || bounds_edited {
+            self.sync_active_color_scale();
+        }
+    }
+
     /// Правый инспектор вкладки «Просмотр 3D».
     pub fn show_inspector(
         &mut self,
@@ -1559,6 +1986,7 @@ impl ViewerTab {
         ui.add_space(10.0);
         inspector_section_label(ui, p, "Раскраска и траектории", 0);
         ui.add_space(4.0);
+        let mut color_mode_changed = false;
         ComboBox::from_label("Режим цвета")
             .selected_text(self.color_mode.label())
             .show_ui(ui, |ui| {
@@ -1573,32 +2001,22 @@ impl ViewerTab {
                         .selectable_value(&mut self.color_mode, mode, mode.label())
                         .clicked()
                     {
-                        match mode {
-                            ColorMode::Sigma3d => {
-                                if let Some(Ok(f)) = self.current_frame().cloned() {
-                                    self.recompute_sigma_range(&f);
-                                }
-                            }
-                            ColorMode::Displacement => {
-                                self.recompute_disp_range_from_current();
-                            }
-                            _ => {}
-                        }
+                        color_mode_changed = true;
                     }
                 }
             });
-        if matches!(self.color_mode, ColorMode::Sigma3d | ColorMode::Displacement)
-            && ui.small_button("Автошкала по текущему кадру").clicked()
-        {
-            match self.color_mode {
-                ColorMode::Sigma3d => {
-                    if let Some(Ok(f)) = self.current_frame().cloned() {
-                        self.recompute_sigma_range(&f);
-                    }
-                }
-                ColorMode::Displacement => self.recompute_disp_range_from_current(),
-                _ => {}
-            }
+        if color_mode_changed {
+            self.sync_active_color_scale();
+        }
+        if let Some(meaning) = self.color_mode.meaning() {
+            ui.label(caption(meaning, p));
+        }
+        if matches!(
+            self.color_mode,
+            ColorMode::Displacement | ColorMode::Sigma3d
+        ) {
+            ui.add_space(4.0);
+            self.scale_editor_ui(ui, p);
         }
         ui.add_space(4.0);
         precision_slider_row_f32(ui, p, "Размер точки", &mut self.point_size, 1.0..=12.0, 0.1, " px");
@@ -1654,5 +2072,389 @@ impl ViewerTab {
              ПКМ/СКМ: сдвиг / Колесо: зум / Пробел: пуск / ←→: кадр",
             p,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Кадр с точками `(track_id, позиция, σ_3D)`.
+    fn test_frame(points: &[(u64, [f32; 3], Option<f32>)]) -> PlyFrame {
+        let mut frame = PlyFrame::default();
+        for &(track_id, position, sigma) in points {
+            frame.points.push(position);
+            frame.colors.push([255, 255, 255]);
+            frame.confidence.push(1.0);
+            frame.sigma_3d_mm.push(sigma);
+            frame.track_ids.push(Some(track_id));
+        }
+        frame
+    }
+
+    /// Добавляет кадр так же, как загрузчик: индексирует треки и считает `loaded`.
+    fn install_frame(tab: &mut ViewerTab, index: usize, frame: PlyFrame) {
+        tab.index_loaded_frame(index, &frame);
+        if tab.frames.len() <= index {
+            tab.frames.resize_with(index + 1, || None);
+        }
+        tab.frames[index] = Some(Ok(frame));
+        tab.loaded += 1;
+    }
+
+    #[test]
+    fn disp_all_frames_scale_does_not_freeze_on_early_noise() {
+        let mut tab = ViewerTab {
+            color_mode: ColorMode::Displacement,
+            disp_scale_mode: ColorScaleMode::AllFrames,
+            ..Default::default()
+        };
+        let (_tx, rx) = channel();
+        tab.rx = Some(rx);
+        install_frame(&mut tab, 0, test_frame(&[(1, [0.0, 0.0, 0.0], None)]));
+        tab.sync_active_color_scale();
+        assert!(
+            tab.disp_range.1 <= 0.01,
+            "на нулевом кадре шкала ещё не откалибрована: {:?}",
+            tab.disp_range
+        );
+
+        // Пришёл шумный кадр: шкала пересчитывается и не «залипает» на шуме.
+        install_frame(&mut tab, 1, test_frame(&[(1, [0.005, 0.0, 0.0], None)]));
+        tab.sync_active_color_scale();
+        assert!(
+            tab.disp_range.1 >= 0.005,
+            "шкала должна учитывать шумный кадр: {:?}",
+            tab.disp_range
+        );
+
+        // Пришла реальная деформация; порог фонового пересчёта ещё не набран,
+        // но завершение загрузки обязано обновить единую шкалу.
+        install_frame(&mut tab, 2, test_frame(&[(1, [2.0, 0.0, 0.0], None)]));
+        tab.sync_active_color_scale();
+        tab.rx = None;
+        tab.sync_active_color_scale();
+        assert!(
+            tab.disp_range.1 >= 2.0,
+            "единая шкала обязана охватывать реальную деформацию: {:?}",
+            tab.disp_range
+        );
+        assert_eq!(tab.disp_range.0, 0.0);
+
+        // На кадрах 0 и 1 шкала остаётся единой по всей записи.
+        tab.current = 0;
+        tab.sync_active_color_scale();
+        assert!(
+            tab.disp_range.1 >= 2.0,
+            "на кадре 0 шкала не должна откатываться к шуму: {:?}",
+            tab.disp_range
+        );
+        tab.current = 1;
+        tab.sync_active_color_scale();
+        assert!(
+            tab.disp_range.1 >= 2.0,
+            "на шумном кадре 1 шкала не должна залипать: {:?}",
+            tab.disp_range
+        );
+
+        // Догрузка более позднего кадра обновляет единую шкалу.
+        install_frame(&mut tab, 3, test_frame(&[(1, [5.0, 0.0, 0.0], None)]));
+        tab.sync_active_color_scale();
+        assert!(
+            tab.disp_range.1 >= 5.0,
+            "единая шкала должна обновиться после догрузки кадра: {:?}",
+            tab.disp_range
+        );
+    }
+
+    #[test]
+    fn disp_current_frame_scale_updates_per_frame() {
+        let mut tab = ViewerTab {
+            color_mode: ColorMode::Displacement,
+            disp_scale_mode: ColorScaleMode::CurrentFrame,
+            ..Default::default()
+        };
+        install_frame(
+            &mut tab,
+            0,
+            test_frame(&[(1, [0.0, 0.0, 0.0], None), (2, [10.0, 0.0, 0.0], None)]),
+        );
+        install_frame(
+            &mut tab,
+            1,
+            test_frame(&[(1, [0.005, 0.0, 0.0], None), (2, [10.005, 0.0, 0.0], None)]),
+        );
+        install_frame(
+            &mut tab,
+            2,
+            test_frame(&[(1, [2.0, 0.0, 0.0], None), (2, [12.0, 0.0, 0.0], None)]),
+        );
+
+        tab.current = 0;
+        tab.sync_active_color_scale();
+        assert_eq!(
+            tab.disp_range,
+            (0.0, 0.01),
+            "нулевой кадр должен давать чистый диапазон 0..0.01"
+        );
+
+        tab.current = 1;
+        tab.sync_active_color_scale();
+        assert!(
+            tab.disp_range.0 >= 0.004 && tab.disp_range.1 <= 0.006,
+            "кадр 1 должен давать шкалу около 0.005: {:?}",
+            tab.disp_range
+        );
+
+        tab.current = 2;
+        tab.sync_active_color_scale();
+        assert!(
+            (tab.disp_range.0 - 2.0).abs() < 1e-3 && tab.disp_range.1 >= 2.0,
+            "кадр 2 должен давать шкалу около 2.0: {:?}",
+            tab.disp_range
+        );
+
+        // Возврат на нулевой кадр снова даёт чистый диапазон, а не старый.
+        tab.current = 0;
+        tab.sync_active_color_scale();
+        assert_eq!(tab.disp_range, (0.0, 0.01));
+    }
+
+    #[test]
+    fn disp_manual_scale_is_preserved() {
+        let mut tab = ViewerTab {
+            color_mode: ColorMode::Displacement,
+            disp_scale_mode: ColorScaleMode::Manual,
+            disp_range: (0.25, 0.75),
+            ..Default::default()
+        };
+        let (_tx, rx) = channel();
+        tab.rx = Some(rx);
+        install_frame(&mut tab, 0, test_frame(&[(1, [0.0, 0.0, 0.0], None)]));
+        install_frame(&mut tab, 1, test_frame(&[(1, [0.005, 0.0, 0.0], None)]));
+        install_frame(&mut tab, 2, test_frame(&[(1, [2.0, 0.0, 0.0], None)]));
+
+        for current in [0usize, 1, 2] {
+            tab.current = current;
+            tab.sync_active_color_scale();
+            assert_eq!(
+                tab.disp_range,
+                (0.25, 0.75),
+                "смена кадра не должна менять ручную шкалу"
+            );
+        }
+
+        // Догрузка новых кадров в ручном режиме тоже не перезаписывает диапазон.
+        install_frame(&mut tab, 3, test_frame(&[(1, [5.0, 0.0, 0.0], None)]));
+        tab.sync_active_color_scale();
+        assert_eq!(tab.disp_range, (0.25, 0.75));
+
+        // И завершение загрузки не перезаписывает диапазон.
+        tab.rx = None;
+        tab.sync_active_color_scale();
+        assert_eq!(tab.disp_range, (0.25, 0.75));
+    }
+
+    #[test]
+    fn format_scale_pair_uses_adaptive_precision() {
+        assert_eq!(
+            format_scale_pair(0.0, 0.005),
+            ("0".to_owned(), "0.005".to_owned())
+        );
+        assert_eq!(
+            format_scale_pair(0.0, 0.08),
+            ("0".to_owned(), "0.08".to_owned())
+        );
+        assert_eq!(
+            format_scale_pair(0.0, 2.5),
+            ("0".to_owned(), "2.5".to_owned())
+        );
+        assert_eq!(
+            format_scale_pair(100.0, 250.0),
+            ("100.0".to_owned(), "250.0".to_owned())
+        );
+        // Узкий ручной диапазон: точность выбирается по span, а не по абсолютной величине.
+        assert_eq!(
+            format_scale_pair(10.0, 10.05),
+            ("10.00".to_owned(), "10.05".to_owned())
+        );
+        // -0.0 и не-finite значения не превращаются в "-0" / "NaN".
+        assert_eq!(format_scale_mm(-0.0), "0");
+        assert_eq!(format_scale_mm(f32::NAN), "0");
+        assert_eq!(
+            format_scale_pair(f32::NAN, f32::INFINITY),
+            ("0".to_owned(), "0".to_owned())
+        );
+    }
+
+    #[test]
+    fn sigma_scale_handles_missing_values_and_modes() {
+        let mut tab = ViewerTab {
+            color_mode: ColorMode::Sigma3d,
+            sigma_scale_mode: ColorScaleMode::AllFrames,
+            ..Default::default()
+        };
+        let (_tx, rx) = channel();
+        tab.rx = Some(rx);
+        // Первые загруженные кадры без sigma_3d_mm.
+        install_frame(&mut tab, 0, test_frame(&[(1, [0.0, 0.0, 0.0], None)]));
+        install_frame(&mut tab, 1, test_frame(&[(1, [1.0, 0.0, 0.0], None)]));
+        tab.sync_active_color_scale();
+        assert_eq!(
+            tab.sigma_range,
+            (0.0, 0.1),
+            "без sigma_3d_mm единая шкала остаётся дефолтной"
+        );
+
+        // Сигнал появился на позднем кадре во время фоновой загрузки.
+        install_frame(
+            &mut tab,
+            2,
+            test_frame(&[
+                (1, [2.0, 0.0, 0.0], Some(0.02)),
+                (2, [3.0, 0.0, 0.0], Some(0.05)),
+            ]),
+        );
+        tab.sync_active_color_scale();
+        assert!(
+            (tab.sigma_range.0 - 0.02).abs() < 1e-6 && (tab.sigma_range.1 - 0.05).abs() < 1e-6,
+            "единая шкала σ_3D должна обновиться после появления значений: {:?}",
+            tab.sigma_range
+        );
+
+        // CurrentFrame берёт σ_3D только текущего кадра.
+        tab.sigma_scale_mode = ColorScaleMode::CurrentFrame;
+        tab.current = 0;
+        tab.sync_active_color_scale();
+        assert_eq!(tab.sigma_range, (0.0, 0.1));
+        tab.current = 2;
+        tab.sync_active_color_scale();
+        assert!(
+            (tab.sigma_range.0 - 0.02).abs() < 1e-6 && (tab.sigma_range.1 - 0.05).abs() < 1e-6,
+            "автошкала кадра должна брать σ_3D текущего кадра: {:?}",
+            tab.sigma_range
+        );
+
+        // Manual не перезаписывается загрузкой и сменой кадра.
+        tab.sigma_scale_mode = ColorScaleMode::Manual;
+        tab.sigma_range = (0.2, 0.4);
+        tab.current = 0;
+        tab.sync_active_color_scale();
+        install_frame(&mut tab, 3, test_frame(&[(1, [4.0, 0.0, 0.0], Some(0.9))]));
+        tab.sync_active_color_scale();
+        assert_eq!(tab.sigma_range, (0.2, 0.4));
+
+        // Возврат Manual -> AllFrames пересчитывает шкалу, а не оставляет ручную.
+        tab.sigma_scale_mode = ColorScaleMode::AllFrames;
+        tab.sync_active_color_scale();
+        assert!(
+            tab.sigma_range.1 >= 0.9,
+            "после Manual -> AllFrames шкала должна пересчитаться по данным: {:?}",
+            tab.sigma_range
+        );
+    }
+
+    #[test]
+    fn disp_all_frames_recomputes_when_anchor_frame_loads_late() {
+        let mut tab = ViewerTab {
+            color_mode: ColorMode::Displacement,
+            disp_scale_mode: ColorScaleMode::AllFrames,
+            ..Default::default()
+        };
+        let (_tx, rx) = channel();
+        tab.rx = Some(rx);
+        // start > 0: сначала загружается кадр 2, затем 1 и 0.
+        install_frame(&mut tab, 2, test_frame(&[(1, [2.0, 0.0, 0.0], None)]));
+        install_frame(&mut tab, 1, test_frame(&[(1, [1.0, 0.0, 0.0], None)]));
+        let generation_before = tab.anchor_generation;
+        tab.sync_active_color_scale();
+        assert!(
+            (tab.disp_range.1 - 1.0).abs() < 1e-6,
+            "якорь пока кадр 1: смещение кадра 2 равно 1.0: {:?}",
+            tab.disp_range
+        );
+
+        // Приход кадра 0 сдвигает якорь; loaded растёт всего на 1 (< 64),
+        // но поколение якорей обязано инвалидировать кэш единой шкалы.
+        install_frame(&mut tab, 0, test_frame(&[(1, [0.0, 0.0, 0.0], None)]));
+        assert!(tab.anchor_generation > generation_before);
+        tab.sync_active_color_scale();
+        assert!(
+            (tab.disp_range.1 - 2.0).abs() < 1e-6,
+            "после прихода кадра 0 якорь сместился, шкала должна стать 0..2: {:?}",
+            tab.disp_range
+        );
+    }
+
+    #[test]
+    fn disp_current_frame_cache_ignores_foreign_frames_but_tracks_anchor_generation() {
+        let mut tab = ViewerTab {
+            color_mode: ColorMode::Displacement,
+            disp_scale_mode: ColorScaleMode::CurrentFrame,
+            current: 2,
+            ..Default::default()
+        };
+        let (_tx, rx) = channel();
+        tab.rx = Some(rx);
+        install_frame(&mut tab, 2, test_frame(&[(1, [2.0, 0.0, 0.0], None)]));
+        tab.sync_active_color_scale();
+        assert_eq!(
+            tab.disp_range,
+            (0.0, 0.01),
+            "пока якорь в кадре 2, смещение текущего кадра равно нулю"
+        );
+        let cache_before = tab.disp_frame_cache;
+
+        // Фоновый чужой кадр (позже текущего) не меняет ключ и не пересчитывает шкалу.
+        install_frame(&mut tab, 3, test_frame(&[(1, [5.0, 0.0, 0.0], None)]));
+        tab.sync_active_color_scale();
+        assert_eq!(
+            tab.disp_frame_cache, cache_before,
+            "фоновый чужой кадр не должен инвалидировать кэш текущего кадра"
+        );
+
+        // Приход кадра 0 меняет якорь — текущий кадр 2 обязан пересчитаться.
+        install_frame(&mut tab, 0, test_frame(&[(1, [0.0, 0.0, 0.0], None)]));
+        tab.sync_active_color_scale();
+        assert!(
+            (tab.disp_range.0 - 2.0).abs() < 1e-3 && tab.disp_range.1 >= 2.0,
+            "смена якоря должна пересчитать автошкалу текущего кадра: {:?}",
+            tab.disp_range
+        );
+    }
+
+    #[test]
+    fn normalize_manual_scale_clamps_invalid_bounds() {
+        let mut range = (2.0, 1.0);
+        normalize_manual_scale(&mut range);
+        assert_eq!(range, (2.0, 2.0 + SCALE_MIN_SPAN));
+
+        let mut range = (-1.0, 0.5);
+        normalize_manual_scale(&mut range);
+        assert_eq!(range, (0.0, 0.5));
+
+        let mut range = (-1.0, -2.0);
+        normalize_manual_scale(&mut range);
+        assert_eq!(range, (0.0, SCALE_MIN_SPAN));
+
+        let mut range = (f32::NAN, 0.5);
+        normalize_manual_scale(&mut range);
+        assert_eq!(range, (0.0, 0.5));
+
+        let mut range = (f32::INFINITY, 0.5);
+        normalize_manual_scale(&mut range);
+        assert_eq!(range, (0.0, 0.5));
+
+        let mut range = (0.25, f32::INFINITY);
+        normalize_manual_scale(&mut range);
+        assert_eq!(range, (0.25, 0.25 + SCALE_MIN_SPAN));
+
+        let mut range = (0.25, f32::NAN);
+        normalize_manual_scale(&mut range);
+        assert_eq!(range, (0.25, 0.25 + SCALE_MIN_SPAN));
+
+        let mut range = (0.25, 0.75);
+        normalize_manual_scale(&mut range);
+        assert_eq!(range, (0.25, 0.75));
     }
 }

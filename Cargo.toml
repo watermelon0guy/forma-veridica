@@ -4,6 +4,13 @@ members = [
     "lib_cv",
     "lib_ui",
     "lib_pipeline",
+    "xtask",
+]
+default-members = [
+    "app",
+    "lib_cv",
+    "lib_ui",
+    "lib_pipeline",
 ]
 resolver = "2"
 
@@ -27,3 +34,17 @@ imageproc = "0.27.0"
 rayon = "1.12.0"
 optical-flow-lk = "0.6.0"
 clap = { version = "4.6.10", features = ["derive"] }
+ureq = { version = "3.6.1", default-features = false, features = ["native-tls-no-default", "json", "gzip", "win-system-proxy"] }
+ruzstd = "0.9.1"
+self-replace = "1.5.1"
+semver = "1.0.28"
+serde_json = "1.0.150"
+sha2 = "0.11.3"
+hex = "0.4.3"
+tempfile = "3.27.0"
+url = "2.5.8"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

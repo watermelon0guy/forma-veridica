@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "self-update")]
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, Modifiers,
@@ -19,6 +21,10 @@ use lib_ui::theme::{
     font_mono_semibold, font_semibold, install_fonts,
 };
 use lib_ui::theme::{danger_button, primary_button, secondary_button};
+#[cfg(feature = "self-update")]
+use lib_ui::theme::{
+    accent_banner, caption, card_compact, dashed_separator, kv_row, mono, muted,
+};
 use lib_ui::toast::ToastManager;
 
 use crate::prefs::UserPrefs;
@@ -26,6 +32,8 @@ use crate::tabs::calibration::{CalibrationTab, CalibrationView};
 use crate::tabs::reconstruction::{ReconstructionTab, ReconstructionView};
 use crate::tabs::target::{TargetTab, default_charuco_spec};
 use crate::tabs::viewer::{ViewerLaunchOptions, ViewerTab};
+#[cfg(feature = "self-update")]
+use crate::updater::{self, UpdateEvent, UpdateInfo, UpdateManager, UpdateState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
@@ -119,6 +127,15 @@ pub struct StudioApp {
     viewer_tab: ViewerTab,
 
     toasts: ToastManager,
+
+    #[cfg(feature = "self-update")]
+    update_manager: UpdateManager,
+    #[cfg(feature = "self-update")]
+    update_modal_open: bool,
+    #[cfg(feature = "self-update")]
+    update_restarting: bool,
+    #[cfg(feature = "self-update")]
+    update_manifest_url: Option<String>,
 }
 
 impl StudioApp {
@@ -146,6 +163,14 @@ impl StudioApp {
             reconstruction_tab: ReconstructionTab::default(),
             viewer_tab: ViewerTab::default(),
             toasts: ToastManager::default(),
+            #[cfg(feature = "self-update")]
+            update_manager: UpdateManager::default(),
+            #[cfg(feature = "self-update")]
+            update_modal_open: false,
+            #[cfg(feature = "self-update")]
+            update_restarting: false,
+            #[cfg(feature = "self-update")]
+            update_manifest_url: updater::configured_manifest_url(),
         };
 
         if let Some(viewer_opts) = startup.viewer {
@@ -153,6 +178,18 @@ impl StudioApp {
             app.viewer_tab.apply_launch_options(ctx, viewer_opts, &mut app.toasts);
         } else if let Some(path) = startup.open_path {
             app.open_startup_path(ctx, &path);
+        }
+
+        // Тихая фоновая проверка обновлений по расписанию (без уведомлений при сбое).
+        #[cfg(feature = "self-update")]
+        if let Some(url) = app.update_manifest_url.clone()
+            && updater::should_auto_check(
+                app.prefs.update_last_checked_unix,
+                updater::current_unix_secs(),
+            )
+        {
+            app.update_manager
+                .start_check(url, false, make_update_wake(ctx));
         }
 
         app
@@ -553,6 +590,529 @@ impl StudioApp {
             });
     }
 
+    #[cfg(feature = "self-update")]
+    fn poll_updater(&mut self, ctx: &egui::Context) {
+        let events = self.update_manager.poll();
+        if !events.is_empty() {
+            ctx.request_repaint();
+        }
+        for event in events {
+            match event {
+                UpdateEvent::UpToDate { latest, manual } => {
+                    self.prefs.update_last_checked_unix = Some(updater::current_unix_secs());
+                    self.prefs.save();
+                    if manual {
+                        if !self.update_modal_open {
+                            self.toasts
+                                .info(format!("Установлена актуальная версия {latest}"));
+                        }
+                    } else if !self.update_modal_open {
+                        self.update_manager.reset_to_available_or_idle();
+                    }
+                }
+                UpdateEvent::UpdateAvailable { info, manual } => {
+                    self.prefs.update_last_checked_unix = Some(updater::current_unix_secs());
+                    let latest_str = info.latest_version.to_string();
+                    if !manual
+                        && self.prefs.update_skipped_version.as_deref()
+                            == Some(latest_str.as_str())
+                    {
+                        self.prefs.save();
+                        self.update_manager.dismiss();
+                    } else {
+                        if manual
+                            && self.prefs.update_skipped_version.as_deref()
+                                == Some(latest_str.as_str())
+                        {
+                            self.prefs.update_skipped_version = None;
+                        }
+                        self.prefs.save();
+                        if manual {
+                            self.update_modal_open = true;
+                        }
+                    }
+                }
+                UpdateEvent::CheckFailed { error, manual } => {
+                    if !manual {
+                        log::warn!("Фоновая проверка обновлений не удалась: {error}");
+                        if !self.update_modal_open {
+                            self.update_manager.reset_to_available_or_idle();
+                        }
+                    } else {
+                        self.update_modal_open = true;
+                    }
+                }
+                UpdateEvent::InstallSucceeded(info) => {
+                    self.toasts.success(format!(
+                        "Обновление {} установлено - требуется перезапуск",
+                        info.latest_version
+                    ));
+                    self.update_modal_open = true;
+                }
+                UpdateEvent::InstallCancelled(info) => {
+                    log::info!("Загрузка обновления {} отменена", info.latest_version);
+                    self.toasts.info("Загрузка обновления отменена");
+                }
+                UpdateEvent::InstallFailed { info, error } => {
+                    log::warn!(
+                        "Не удалось установить обновление {}: {error}",
+                        info.latest_version
+                    );
+                    self.toasts
+                        .error("Не удалось установить обновление", error.to_string());
+                    self.update_modal_open = true;
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "self-update")]
+    fn restart_after_update(&mut self, ctx: &egui::Context) {
+        if self.update_restarting {
+            return;
+        }
+        let reopen_path = self.project.as_ref().map(|pr| pr.root_dir.as_path());
+        match updater::spawn_restarted_process(reopen_path) {
+            Ok(()) => {
+                self.update_restarting = true;
+                self.update_modal_open = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.toasts
+                    .error("Не удалось перезапустить приложение", e.to_string());
+            }
+        }
+    }
+
+    #[cfg(feature = "self-update")]
+    fn close_update_modal_like_x(&mut self) {
+        self.update_modal_open = false;
+        if matches!(
+            self.update_manager.state(),
+            UpdateState::Failed { .. } | UpdateState::UpToDate { .. }
+        ) {
+            self.update_manager.reset_to_available_or_idle();
+        }
+    }
+
+    #[cfg(feature = "self-update")]
+    fn show_update_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.update_modal_open {
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.close_update_modal_like_x();
+            return;
+        }
+
+        let state = self.update_manager.state().clone();
+        let busy_task = self.any_task_running();
+        let cancelling = self.update_manager.is_cancelling();
+        let can_restart = !busy_task && !self.update_restarting;
+        let mut window_open = self.update_modal_open;
+        let mut close_modal = false;
+        let mut close_and_reset = false;
+        let mut start_check_now = false;
+        let mut start_install_info: Option<UpdateInfo> = None;
+        let mut cancel_install_now = false;
+        let mut skip_version: Option<String> = None;
+        let mut open_release_url: Option<String> = None;
+        let mut save_and_restart = false;
+        let mut restart_now = false;
+
+        egui::Window::new("Обновление приложения")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut window_open)
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.set_max_width(500.0);
+
+                match &state {
+                    UpdateState::Idle => {
+                        kv_row(ui, p, "Текущая версия", updater::CURRENT_VERSION);
+                        if self.update_manifest_url.is_none() {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(muted(
+                                    format!(
+                                        "Источник обновлений не настроен (задайте {}).",
+                                        updater::UPDATE_URL_ENV
+                                    ),
+                                    p,
+                                ))
+                                .wrap(),
+                            );
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if primary_button(
+                                ui,
+                                p,
+                                "Проверить обновления",
+                                self.update_manifest_url.is_some(),
+                            )
+                            .clicked()
+                            {
+                                start_check_now = true;
+                            }
+                            if secondary_button(ui, p, "Закрыть").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    }
+                    UpdateState::Checking { .. } => {
+                        ui.label(
+                            RichText::new("Проверка наличия обновлений…")
+                                .size(13.0)
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        kv_row(ui, p, "Текущая версия", updater::CURRENT_VERSION);
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if secondary_button(ui, p, "Скрыть").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    }
+                    UpdateState::UpToDate { latest, .. } => {
+                        accent_banner(ui, p, p.ok, p.ok_soft, |ui| {
+                            ui.label(
+                                RichText::new("Установлена актуальная версия")
+                                    .font(font_semibold(12.5))
+                                    .color(p.text_primary),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        kv_row(ui, p, "Текущая версия", updater::CURRENT_VERSION);
+                        kv_row(ui, p, "Доступная версия", &latest.to_string());
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if secondary_button(ui, p, "Закрыть").clicked() {
+                                close_modal = true;
+                                close_and_reset = true;
+                            }
+                        });
+                    }
+                    UpdateState::Available(info) => {
+                        kv_row(ui, p, "Текущая версия", &info.current_version.to_string());
+                        kv_row(ui, p, "Доступная версия", &info.latest_version.to_string());
+                        if let Some(size) = info.compressed_size {
+                            kv_row(ui, p, "Размер загрузки", &updater::format_bytes(size));
+                        }
+                        if let Some(notes) = &info.notes {
+                            dashed_separator(ui, p);
+                            ui.label(
+                                RichText::new("Что нового")
+                                    .font(font_semibold(12.0))
+                                    .color(p.text_secondary),
+                            );
+                            ui.add_space(4.0);
+                            card_compact(ui, p, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt("fv_update_notes_scroll")
+                                    .max_height(180.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(notes)
+                                                    .size(12.5)
+                                                    .color(p.text_primary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
+                        }
+                        if busy_task {
+                            ui.add_space(8.0);
+                            accent_banner(ui, p, p.warn, p.warn_soft, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Идёт активный расчёт. Установка станет доступна после завершения или отмены задачи.",
+                                        )
+                                        .size(12.0)
+                                        .color(p.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if primary_button(ui, p, "Скачать и установить", !busy_task)
+                                .on_disabled_hover_text(
+                                    "Дождитесь завершения или отмены активного расчёта",
+                                )
+                                .clicked()
+                            {
+                                start_install_info = Some(info.clone());
+                            }
+                            if let Some(url) = &info.release_url
+                                && secondary_button(ui, p, "Страница релиза").clicked()
+                            {
+                                open_release_url = Some(url.clone());
+                            }
+                            if secondary_button(ui, p, "Пропустить версию").clicked() {
+                                skip_version = Some(info.latest_version.to_string());
+                            }
+                            if secondary_button(ui, p, "Позже").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    }
+                    UpdateState::Downloading { info, progress } => {
+                        let bytes_text = match (progress.total_bytes, progress.fraction()) {
+                            (Some(total), Some(frac)) if total > 0 => format!(
+                                "{} из {} ({:.0}%)",
+                                updater::format_bytes(progress.downloaded_bytes),
+                                updater::format_bytes(total),
+                                (frac * 100.0).clamp(0.0, 100.0)
+                            ),
+                            _ => updater::format_bytes(progress.downloaded_bytes),
+                        };
+                        let title_text = if cancelling {
+                            "Отмена загрузки…".to_owned()
+                        } else {
+                            format!("Загрузка версии {}…", info.latest_version)
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(title_text)
+                                    .size(13.0)
+                                    .color(p.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(mono(bytes_text, p));
+                            });
+                        });
+                        ui.add_space(6.0);
+                        if let Some(frac) = progress.fraction() {
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .fill(p.accent_fill)
+                                    .corner_radius(CornerRadius::ZERO)
+                                    .desired_height(14.0),
+                            );
+                        } else {
+                            ctx.request_repaint_after(Duration::from_millis(33));
+                            draw_indeterminate_progress_bar(ui, p);
+                        }
+                        ui.add_space(4.0);
+                        ui.label(caption(
+                            "Окно можно скрыть - загрузка продолжится в фоне.",
+                            p,
+                        ));
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled_ui(!cancelling, |ui| danger_button(ui, p, "Отменить"))
+                                .inner
+                                .clicked()
+                            {
+                                cancel_install_now = true;
+                            }
+                            if secondary_button(ui, p, "Скрыть").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    }
+                    UpdateState::ReadyToRestart { info } => {
+                        accent_banner(ui, p, p.ok, p.ok_soft, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Обновление {} установлено. Перезапустите приложение, чтобы перейти на новую версию.",
+                                        info.latest_version
+                                    ))
+                                    .size(12.5)
+                                    .color(p.text_primary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        if busy_task {
+                            ui.add_space(8.0);
+                            accent_banner(ui, p, p.warn, p.warn_soft, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Дождитесь завершения или отмены активного расчёта перед перезапуском.",
+                                        )
+                                        .size(12.0)
+                                        .color(p.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                        if self.project_dirty {
+                            ui.add_space(8.0);
+                            let warn_text = if self.project.is_some() {
+                                "В открытом проекте есть несохранённые изменения."
+                            } else {
+                                "В текущей сессии есть несохранённые изменения (без проекта). Сохраните их через меню проекта или перезапустите без сохранения."
+                            };
+                            accent_banner(ui, p, p.warn, p.warn_soft, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(warn_text).size(12.0).color(p.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if self.project_dirty {
+                                if self.project.is_some()
+                                    && primary_button(
+                                        ui,
+                                        p,
+                                        "Сохранить и перезапустить",
+                                        can_restart,
+                                    )
+                                    .on_disabled_hover_text(
+                                        "Дождитесь завершения или отмены активного расчёта",
+                                    )
+                                    .clicked()
+                                {
+                                    save_and_restart = true;
+                                }
+                                if ui
+                                    .add_enabled_ui(can_restart, |ui| {
+                                        danger_button(ui, p, "Перезапустить без сохранения")
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(
+                                        "Дождитесь завершения или отмены активного расчёта",
+                                    )
+                                    .clicked()
+                                {
+                                    restart_now = true;
+                                }
+                            } else if primary_button(ui, p, "Перезапустить сейчас", can_restart)
+                                .on_disabled_hover_text(
+                                    "Дождитесь завершения или отмены активного расчёта",
+                                )
+                                .clicked()
+                            {
+                                restart_now = true;
+                            }
+                            if secondary_button(ui, p, "Позже").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    }
+                    UpdateState::Failed { info, error, .. } => {
+                        accent_banner(ui, p, p.err, p.err_soft, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(error.to_string())
+                                        .size(12.5)
+                                        .color(p.text_primary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        let release_url = info.as_ref().and_then(|i| i.release_url.as_ref());
+                        if error.is_permission_denied() {
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::Label::new(muted(
+                                    "Каталог приложения недоступен для записи. Установите обновление вручную или перенесите приложение в пользовательскую папку.",
+                                    p,
+                                ))
+                                .wrap(),
+                            );
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if error.is_permission_denied() {
+                                if let Some(url) = release_url
+                                    && primary_button(ui, p, "Открыть страницу релиза", true)
+                                        .clicked()
+                                {
+                                    open_release_url = Some(url.clone());
+                                }
+                            } else {
+                                if let Some(info) = info {
+                                    if primary_button(ui, p, "Повторить", !busy_task)
+                                        .on_disabled_hover_text(
+                                            "Дождитесь завершения или отмены активного расчёта",
+                                        )
+                                        .clicked()
+                                    {
+                                        start_install_info = Some(info.clone());
+                                    }
+                                } else if self.update_manifest_url.is_some()
+                                    && primary_button(ui, p, "Повторить проверку", true).clicked()
+                                {
+                                    start_check_now = true;
+                                }
+                                if let Some(url) = release_url
+                                    && secondary_button(ui, p, "Страница релиза").clicked()
+                                {
+                                    open_release_url = Some(url.clone());
+                                }
+                            }
+                            if secondary_button(ui, p, "Закрыть").clicked() {
+                                close_modal = true;
+                                close_and_reset = true;
+                            }
+                        });
+                    }
+                }
+            });
+
+        let still_open = window_open && !close_modal;
+        let closed_by_x = self.update_modal_open && !window_open;
+        self.update_modal_open = still_open;
+
+        if close_and_reset
+            || (closed_by_x
+                && matches!(
+                    state,
+                    UpdateState::Failed { .. } | UpdateState::UpToDate { .. }
+                ))
+        {
+            self.update_manager.reset_to_available_or_idle();
+        }
+        if start_check_now && let Some(url) = self.update_manifest_url.clone() {
+            self.update_manager
+                .start_check(url, true, make_update_wake(ctx));
+        }
+        if let Some(info) = start_install_info {
+            self.update_manager
+                .start_install(info, make_update_wake(ctx));
+        }
+        if cancel_install_now {
+            self.update_manager.cancel_install();
+        }
+        if let Some(ver) = skip_version {
+            self.prefs.update_skipped_version = Some(ver);
+            self.prefs.save();
+            self.update_manager.dismiss();
+            self.update_modal_open = false;
+        }
+        if let Some(url) = open_release_url {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        if save_and_restart {
+            if self.save_project() {
+                self.restart_after_update(ctx);
+            }
+        } else if restart_now {
+            self.restart_after_update(ctx);
+        }
+    }
+
     fn close_project(&mut self) {
         if self.any_task_running() {
             self.toasts.warn(
@@ -650,6 +1210,16 @@ impl StudioApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.pending_project_action.is_some() {
+            return;
+        }
+        #[cfg(feature = "self-update")]
+        if self.update_modal_open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.close_update_modal_like_x();
+            }
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -905,6 +1475,49 @@ impl StudioApp {
                                     }
                                 }
                             }
+
+                            #[cfg(feature = "self-update")]
+                            {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!("Версия {}", updater::CURRENT_VERSION))
+                                        .font(font_mono(11.0))
+                                        .color(p.text_muted),
+                                );
+                                let (menu_label, menu_enabled, should_start_check) =
+                                    match self.update_manager.state() {
+                                        UpdateState::ReadyToRestart { .. } => {
+                                            ("Перезапустить для обновления…", true, false)
+                                        }
+                                        UpdateState::Checking { .. }
+                                        | UpdateState::Downloading { .. } => {
+                                            ("Статус обновления…", true, false)
+                                        }
+                                        _ => (
+                                            "Проверить обновления…",
+                                            self.update_manifest_url.is_some(),
+                                            true,
+                                        ),
+                                    };
+                                let mut check_btn =
+                                    ui.add_enabled(menu_enabled, egui::Button::new(menu_label));
+                                if !menu_enabled {
+                                    check_btn = check_btn.on_disabled_hover_text(format!(
+                                        "Источник обновлений не настроен (задайте {})",
+                                        updater::UPDATE_URL_ENV
+                                    ));
+                                }
+                                if check_btn.clicked() {
+                                    ui.close();
+                                    self.update_modal_open = true;
+                                    if should_start_check
+                                        && let Some(url) = self.update_manifest_url.clone()
+                                    {
+                                        self.update_manager
+                                            .start_check(url, true, make_update_wake(&ctx));
+                                    }
+                                }
+                            }
                         });
 
                     // Пунктирный вертикальный разделитель на всю высоту шапки.
@@ -1023,6 +1636,74 @@ impl StudioApp {
                             }
                         }
 
+                        // Ненавязчивый индикатор доступного/загружаемого/установленного обновления.
+                        #[cfg(feature = "self-update")]
+                        {
+                            let chip = match self.update_manager.state() {
+                                UpdateState::Available(info) => Some((
+                                    p.accent,
+                                    format!("v{}", info.latest_version),
+                                    None,
+                                    format!(
+                                        "Доступно обновление {} - нажмите для подробностей",
+                                        info.latest_version
+                                    ),
+                                )),
+                                UpdateState::Downloading { info, progress } => {
+                                    let (label, min_sample) = match progress.fraction() {
+                                        Some(frac) => (
+                                            format!(
+                                                "{:>3.0}%",
+                                                (frac * 100.0).clamp(0.0, 100.0)
+                                            ),
+                                            Some("100%"),
+                                        ),
+                                        None => (
+                                            updater::format_bytes(progress.downloaded_bytes),
+                                            Some("999.9 МБ"),
+                                        ),
+                                    };
+                                    let tip = match progress.total_bytes {
+                                        Some(total) if total > 0 => format!(
+                                            "Загрузка обновления {}: {} из {}",
+                                            info.latest_version,
+                                            updater::format_bytes(progress.downloaded_bytes),
+                                            updater::format_bytes(total)
+                                        ),
+                                        _ => format!(
+                                            "Загрузка обновления {}: {}",
+                                            info.latest_version,
+                                            updater::format_bytes(progress.downloaded_bytes)
+                                        ),
+                                    };
+                                    Some((p.accent, label, min_sample, tip))
+                                }
+                                UpdateState::ReadyToRestart { info } => Some((
+                                    p.ok,
+                                    "Перезапуск".to_owned(),
+                                    None,
+                                    format!(
+                                        "Обновление {} установлено - нажмите для перезапуска",
+                                        info.latest_version
+                                    ),
+                                )),
+                                _ => None,
+                            };
+                            if let Some((bar_color, text, min_sample, tooltip)) = chip
+                                && header_update_chip(
+                                    ui,
+                                    p,
+                                    bar_color,
+                                    &text,
+                                    min_sample,
+                                    &tooltip,
+                                )
+                                .clicked()
+                            {
+                                self.update_modal_open = true;
+                            }
+                        }
+
                         // Живой индикатор фоновой задачи, если идёт на другой вкладке.
                         if let Some((frac, _)) = self.calibration_tab.running_summary()
                             && self.active_tab != AppTab::Calibration
@@ -1075,9 +1756,17 @@ fn header_calib_chip(
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let fill = if resp.hovered() { p.bg_hover } else { p.bg_card };
-        let border = if resp.hovered() {
-            p.border_strong
+        let pressed = resp.is_pointer_button_down_on();
+        let hovered = resp.hovered();
+        let fill = if pressed {
+            p.bg_active
+        } else if hovered {
+            p.bg_hover
+        } else {
+            p.bg_card
+        };
+        let border = if pressed || hovered {
+            p.accent
         } else {
             p.border_subtle
         };
@@ -1096,7 +1785,123 @@ fn header_calib_chip(
         );
         painter.galley(text_pos, galley, p.text_primary);
     }
-    resp.on_hover_text(tooltip)
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+#[cfg(feature = "self-update")]
+fn make_update_wake(ctx: &egui::Context) -> Arc<dyn Fn() + Send + Sync> {
+    let wake_ctx = ctx.clone();
+    Arc::new(move || {
+        wake_ctx.request_repaint();
+    })
+}
+
+/// Индетерминантный трек прогресса `0px` (высота 14px, фон `bg_track`, бегущий сегмент `accent_fill`).
+#[cfg(feature = "self-update")]
+fn draw_indeterminate_progress_bar(ui: &mut Ui, p: &Palette) {
+    let width = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::ZERO,
+            p.bg_track,
+            Stroke::new(1.0, p.border_subtle),
+            StrokeKind::Inside,
+        );
+        let inner = rect.shrink(1.0);
+        if inner.width() > 2.0 && inner.height() > 0.0 {
+            let seg_w = (inner.width() * 0.28).max(16.0).min(inner.width());
+            let travel = (inner.width() - seg_w).max(0.0);
+            let t = ui.ctx().input(|i| i.time);
+            // Плавное возвратно-поступательное движение сегмента (период ~1.6 с).
+            let phase = 0.5 - 0.5 * (t * std::f64::consts::PI / 0.8).cos();
+            let seg_left = inner.left() + travel * (phase as f32);
+            let seg = Rect::from_min_size(
+                egui::pos2(seg_left, inner.top()),
+                vec2(seg_w, inner.height()),
+            );
+            painter.rect_filled(seg, CornerRadius::ZERO, p.accent_fill);
+        }
+    }
+}
+
+/// Ненавязчивый чип статуса автообновления в шапке с `3px` левой полоской и `Icon::ArrowUp`.
+#[cfg(feature = "self-update")]
+fn header_update_chip(
+    ui: &mut Ui,
+    p: &Palette,
+    bar_color: egui::Color32,
+    text: &str,
+    min_text_sample: Option<&str>,
+    tooltip: &str,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font_mono(11.5), p.text_primary);
+    let min_text_w = min_text_sample
+        .map(|sample| {
+            ui.painter()
+                .layout_no_wrap(
+                    sample.to_owned(),
+                    font_mono(11.5),
+                    egui::Color32::PLACEHOLDER,
+                )
+                .size()
+                .x
+        })
+        .unwrap_or(0.0);
+    let text_w = galley.size().x.max(min_text_w);
+    let desired = vec2(text_w + 32.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let pressed = resp.is_pointer_button_down_on();
+        let hovered = resp.hovered();
+        let fill = if pressed {
+            p.bg_active
+        } else if hovered {
+            p.bg_hover
+        } else {
+            p.bg_card
+        };
+        let border = if pressed || hovered {
+            p.accent
+        } else {
+            p.border_subtle
+        };
+        painter.rect(
+            rect,
+            CornerRadius::ZERO,
+            fill,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        let bar = Rect::from_min_max(
+            rect.left_top(),
+            egui::pos2(rect.left() + 3.0, rect.bottom()),
+        );
+        painter.rect_filled(bar, CornerRadius::ZERO, bar_color);
+        let icon_rect = Rect::from_center_size(
+            egui::pos2(rect.left() + 14.0, rect.center().y),
+            Vec2::splat(12.0),
+        );
+        paint_icon(painter, icon_rect, Icon::ArrowUp, bar_color);
+        let text_x = if min_text_sample.is_some() {
+            rect.left() + 24.0 + (text_w - galley.size().x)
+        } else {
+            rect.left() + 24.0
+        };
+        let text_pos = egui::pos2(
+            text_x,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, p.text_primary);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }
 
 /// Строгая кнопка меню проекта в шапке (выровнена по вертикальному центру).
@@ -1113,17 +1918,17 @@ fn project_menu_button(
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let fill = if is_open {
+        let pressed = resp.is_pointer_button_down_on();
+        let hovered = resp.hovered();
+        let fill = if is_open || pressed {
             p.bg_active
-        } else if resp.hovered() {
+        } else if hovered {
             p.bg_hover
         } else {
             p.bg_card
         };
-        let border = if is_open {
+        let border = if is_open || pressed || hovered {
             p.accent
-        } else if resp.hovered() {
-            p.border_strong
         } else {
             p.border_subtle
         };
@@ -1139,11 +1944,21 @@ fn project_menu_button(
         // Геометрический шеврон вниз справа.
         let cx = rect.right() - 10.0;
         let cy = rect.center().y;
-        let chev = Stroke::new(1.25, if is_open { p.accent } else { p.text_muted });
+        let chev = Stroke::new(
+            1.25,
+            if is_open || pressed {
+                p.accent
+            } else if hovered {
+                p.text_primary
+            } else {
+                p.text_muted
+            },
+        );
         painter.line_segment([egui::pos2(cx - 3.0, cy - 1.5), egui::pos2(cx, cy + 2.0)], chev);
         painter.line_segment([egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.0, cy - 1.5)], chev);
     }
-    resp.on_hover_text("Меню проекта (Ctrl+S — сохранить)")
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Меню проекта (Ctrl+S — сохранить)")
 }
 
 /// Компактная кнопка-образец в шапке для выбора акцентного цвета.
@@ -1160,17 +1975,17 @@ fn accent_picker_button(
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let fill = if is_open {
+        let pressed = resp.is_pointer_button_down_on();
+        let hovered = resp.hovered();
+        let fill = if is_open || pressed {
             p.bg_active
-        } else if resp.hovered() {
+        } else if hovered {
             p.bg_hover
         } else {
             p.bg_input
         };
-        let border = if is_open {
+        let border = if is_open || pressed || hovered {
             p.accent
-        } else if resp.hovered() {
-            p.border_strong
         } else {
             p.border_subtle
         };
@@ -1185,7 +2000,9 @@ fn accent_picker_button(
         painter.rect_filled(swatch, CornerRadius::ZERO, current.swatch_color(mode));
     }
 
-    let resp = resp.on_hover_text(format!("Акцентный цвет: {}", current.label_ru()));
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Акцентный цвет: {}", current.label_ru()));
 
     egui::Popup::from_toggle_button_response(&resp)
         .id(popup_id)
@@ -1266,16 +2083,25 @@ fn nav_tab_button(
     // Ширина всегда измеряется по SemiBold, чтобы соседние вкладки не сдвигались при переключении.
     let measure_w = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font_semibold(12.5), fg)
+        .layout_no_wrap(
+            label.to_owned(),
+            font_semibold(12.5),
+            egui::Color32::PLACEHOLDER,
+        )
         .size()
         .x;
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    // Цвет текста применяем при отрисовке, иначе он запекается в galley.
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER);
     let key_w = 15.0;
     let desired = vec2(measure_w + 36.0 + key_w + 6.0, 38.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
+        let pressed = response.is_pointer_button_down_on();
+        let hovered = response.hovered();
         if selected {
             painter.rect_filled(rect, CornerRadius::ZERO, p.bg_card);
             let bar = Rect::from_min_max(
@@ -1283,7 +2109,13 @@ fn nav_tab_button(
                 egui::pos2(rect.right(), rect.bottom()),
             );
             painter.rect_filled(bar, CornerRadius::ZERO, p.accent);
-        } else if response.hovered() {
+        } else if pressed {
+            painter.rect_filled(
+                rect.shrink2(vec2(0.0, 4.0)),
+                CornerRadius::ZERO,
+                p.bg_active,
+            );
+        } else if hovered {
             painter.rect_filled(rect.shrink2(vec2(0.0, 4.0)), CornerRadius::ZERO, p.bg_hover);
         }
 
@@ -1295,10 +2127,16 @@ fn nav_tab_button(
             painter,
             icon_rect,
             icon,
-            if selected { p.accent } else if response.hovered() { p.text_primary } else { fg },
+            if selected {
+                p.accent
+            } else if hovered || pressed {
+                p.text_primary
+            } else {
+                fg
+            },
         );
         let text_pos = egui::pos2(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5);
-        let text_col = if selected || response.hovered() {
+        let text_col = if selected || hovered || pressed {
             p.text_primary
         } else {
             p.text_secondary
@@ -1326,7 +2164,7 @@ fn nav_tab_button(
         );
     }
 
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 impl eframe::App for StudioApp {
@@ -1352,6 +2190,8 @@ impl eframe::App for StudioApp {
             self.project_dirty = true;
             self.save_project();
         }
+        #[cfg(feature = "self-update")]
+        self.poll_updater(&ctx);
 
         // --- Верхняя панель навигации ---
         Panel::top("fv_top_bar")
@@ -1535,6 +2375,10 @@ impl eframe::App for StudioApp {
 
         // --- Модал подтверждения несохранённых изменений и тосты ---
         self.show_unsaved_confirm_modal(&ctx, &p);
+        #[cfg(feature = "self-update")]
+        if self.pending_project_action.is_none() {
+            self.show_update_modal(&ctx, &p);
+        }
         self.toasts.show(&ctx, &p);
     }
 }

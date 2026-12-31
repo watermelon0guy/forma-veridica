@@ -19,6 +19,7 @@ use crate::theme::{
 
 const UP: Vector3<f32> = Vector3::new(0.0, -1.0, 0.0);
 const MAX_PITCH: f32 = 1.55;
+const DEFAULT_SCENE_FOV_DEG: f32 = 40.0;
 
 /// Контрастные цвета осей X/Y/Z с учётом темы (Dark / Light).
 fn axis_colors(p: &Palette) -> [Color32; 3] {
@@ -91,13 +92,9 @@ impl OrbitCamera {
                 Self::looking_from(eye, center, fov_deg)
             }
             ViewPreset::Cam0 => {
-                // Если центр сцены совпал с началом координат — смотрим вперёд по +Z камеры 0.
-                let target = if center.coords.norm() < 1e-2 {
-                    Point3::new(0.0, 0.0, dist)
-                } else {
-                    center
-                };
-                Self::looking_from(Point3::origin(), target, fov_deg)
+                // Камера 0 стоит в начале координат и смотрит вдоль +Z на глубину сцены.
+                let depth = if center.z > 1e-2 { center.z } else { dist };
+                Self::looking_from(Point3::origin(), Point3::new(0.0, 0.0, depth), fov_deg)
             }
         }
     }
@@ -358,6 +355,8 @@ pub struct CalibrationSceneState {
     pub show_grid: bool,
     /// Опционально выделенный индекс вида доски (`0..rig_se3_target.len()`).
     pub selected_board: Option<usize>,
+    /// Индекс камеры рига, из которой смотрит ракурс «Из камеры».
+    pub selected_camera: usize,
     /// Хэш/идентификатор текущей калибровки для автосброса камеры при загрузке новой.
     last_signature: u64,
 }
@@ -371,6 +370,7 @@ impl Default for CalibrationSceneState {
             show_baselines: true,
             show_grid: true,
             selected_board: None,
+            selected_camera: 0,
             last_signature: 0,
         }
     }
@@ -481,6 +481,86 @@ impl CalibrationSceneState {
         h
     }
 
+    /// Ракурс «Из камеры `cam_idx`»: оптический центр и ось `+Z` камеры,
+    /// цель на средней глубине досок и `fov_deg` по её реальным интринсикам.
+    fn camera_view(
+        bundle: &CalibrationBundle,
+        cam_idx: usize,
+        mean_board_z: f32,
+        board_size: [f32; 2],
+        canvas_aspect: f32,
+    ) -> OrbitCamera {
+        let cam_se3_rig = bundle
+            .export
+            .cam_se3_rig
+            .get(cam_idx)
+            .copied()
+            .unwrap_or_else(Iso3::identity);
+        let rig_se3_cam = cam_se3_rig.inverse();
+        let eye64 = rig_se3_cam * Point3::origin();
+        let eye = Point3::new(eye64.x as f32, eye64.y as f32, eye64.z as f32);
+
+        // Средняя положительная глубина центров досок в СК выбранной камеры
+        // (для удобного вращения вокруг мишени).
+        let origin_shift = Self::board_origin_shift(bundle);
+        let mut z_sum = 0.0f64;
+        let mut z_cnt = 0usize;
+        for pose in &bundle.export.rig_se3_target {
+            let c_rig = *pose
+                * Point3::new(
+                    origin_shift + board_size[0] as f64 * 0.5,
+                    origin_shift + board_size[1] as f64 * 0.5,
+                    0.0,
+                );
+            let c_cam = cam_se3_rig * c_rig;
+            if c_cam.z.is_finite() && c_cam.z > 0.0 {
+                z_sum += c_cam.z;
+                z_cnt += 1;
+            }
+        }
+        let depth = if z_cnt > 0 {
+            (z_sum / z_cnt as f64).max(20.0)
+        } else {
+            (mean_board_z as f64).max(20.0)
+        };
+
+        let target64 = rig_se3_cam * Point3::new(0.0, 0.0, depth);
+        let target = Point3::new(target64.x as f32, target64.y as f32, target64.z as f32);
+
+        // Базовая камера вдоль оптической оси; углы кадра камеры переводим в её
+        // view-координаты, чтобы учесть крен (`roll`) относительно мирового UP.
+        let mut cam = OrbitCamera::looking_from(eye, target, DEFAULT_SCENE_FOV_DEG);
+        let view = cam.view();
+        let (w_px, h_px, fx, fy, cx, cy) = camera_frustum_params(bundle, cam_idx);
+        let corners_cam = [
+            Point3::new((0.0 - cx) / fx, (0.0 - cy) / fy, 1.0),
+            Point3::new((w_px - cx) / fx, (0.0 - cy) / fy, 1.0),
+            Point3::new((w_px - cx) / fx, (h_px - cy) / fy, 1.0),
+            Point3::new((0.0 - cx) / fx, (h_px - cy) / fy, 1.0),
+        ];
+        let mut tan_v = 0.0f64;
+        let mut tan_h = 0.0f64;
+        for corner_cam in corners_cam {
+            let corner64 = rig_se3_cam * corner_cam;
+            let corner_world = Point3::new(
+                corner64.x as f32,
+                corner64.y as f32,
+                corner64.z as f32,
+            );
+            let c = view * corner_world;
+            let depth = -(c.z as f64);
+            if depth > 1e-4 {
+                tan_v = tan_v.max((c.y as f64 / depth).abs());
+                tan_h = tan_h.max((c.x as f64 / depth).abs());
+            }
+        }
+        let aspect = (canvas_aspect as f64).max(0.25);
+        let tan_half = tan_v.max(tan_h / aspect) * 1.15;
+        cam.fov_deg = (2.0 * tan_half.atan().to_degrees() as f32).clamp(10.0, 110.0);
+
+        cam
+    }
+
     /// Отображает интерактивную 3D-сцену диспозиции камер и поз калибровочной доски.
     pub fn show(&mut self, ui: &mut Ui, p: &Palette, bundle: &CalibrationBundle) {
         let sig = Self::bundle_signature(bundle);
@@ -492,30 +572,56 @@ impl CalibrationSceneState {
                 ViewPreset::Iso,
                 scene_center,
                 scene_radius,
-                40.0,
+                DEFAULT_SCENE_FOV_DEG,
             ));
             self.last_signature = sig;
             self.selected_board = None;
+            self.selected_camera = 0;
+        }
+
+        let num_cams = bundle.export.cam_se3_rig.len().max(1);
+        if self.selected_camera >= num_cams {
+            self.selected_camera = 0;
         }
 
         // Верхняя полоса управления 3D-сценой.
+        let mut clicked_preset: Option<ViewPreset> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            let cam_label = format!("Из камеры {}", self.selected_camera);
             segmented_track(ui, p, |ui| {
                 for (label, preset) in [
                     ("Изометрия", ViewPreset::Iso),
                     ("Сверху", ViewPreset::Top),
                     ("Спереди", ViewPreset::Front),
                     ("Сбоку", ViewPreset::Side),
-                    ("Из камеры 0", ViewPreset::Cam0),
+                    (cam_label.as_str(), ViewPreset::Cam0),
                 ] {
                     if segment_button(ui, p, false, label).clicked() {
-                        let fov = self.camera.map_or(40.0, |c| c.fov_deg);
-                        self.camera =
-                            Some(OrbitCamera::preset(preset, scene_center, scene_radius, fov));
+                        clicked_preset = Some(preset);
                     }
                 }
             });
+
+            if num_cams > 1 {
+                let cam_before = self.selected_camera;
+                egui::ComboBox::from_id_salt("calib_scene_cam_select")
+                    .width(96.0)
+                    .selected_text(format!("Камера {}", self.selected_camera))
+                    .show_ui(ui, |ui| {
+                        for idx in 0..num_cams {
+                            ui.selectable_value(
+                                &mut self.selected_camera,
+                                idx,
+                                format!("Камера {idx}"),
+                            );
+                        }
+                    });
+                if clicked_preset.is_none() && self.selected_camera != cam_before {
+                    // Смена камеры сразу переключает 3D-вид на выбранную камеру.
+                    clicked_preset = Some(ViewPreset::Cam0);
+                }
+            }
 
             ui.separator();
             let boards_lbl = format!("Доски ({})", bundle.export.rig_se3_target.len());
@@ -549,6 +655,21 @@ impl CalibrationSceneState {
         let canvas_size = vec2(avail.x.max(240.0), avail.y.max(240.0));
         let (response, painter) = ui.allocate_painter(canvas_size, Sense::click_and_drag());
         let rect = response.rect;
+        if let Some(preset) = clicked_preset {
+            self.camera = Some(match preset {
+                ViewPreset::Cam0 => {
+                    let aspect = rect.width() / rect.height().max(1.0);
+                    Self::camera_view(
+                        bundle,
+                        self.selected_camera,
+                        mean_board_z,
+                        board_size,
+                        aspect,
+                    )
+                }
+                _ => OrbitCamera::preset(preset, scene_center, scene_radius, DEFAULT_SCENE_FOV_DEG),
+            });
+        }
         painter.rect_filled(rect, CornerRadius::ZERO, p.bg_canvas);
         painter.rect_stroke(
             rect,
@@ -585,8 +706,12 @@ impl CalibrationSceneState {
         }
 
         // 2. Мировые оси в начале координат (СК камеры 0).
+        // Когда смотрим прямо из начала координат, оси вырождаются и подпись «Z»
+        // повисает в центре кадра поверх досок (ориентацию показывает триада в углу).
         let axis_len = (scene_radius * 0.22).clamp(15.0, 120.0);
-        draw_world_axes(&clipped, &cam, &view, rect, p, Point3::origin(), axis_len);
+        if (cam.eye() - Point3::origin()).norm() >= axis_len * 0.1 {
+            draw_world_axes(&clipped, &cam, &view, rect, p, Point3::origin(), axis_len);
+        }
 
         // 3. Позы калибровочной доски.
         let export = &bundle.export;
@@ -715,6 +840,27 @@ impl CalibrationSceneState {
                 let w = rig_se3_cam * pt;
                 Point3::new(w.x as f32, w.y as f32, w.z as f32)
             });
+
+            let at_cam_eye = (cam.eye() - c32).norm() < frustum_depth * 0.25;
+
+            if at_cam_eye {
+                // Смотрим прямо из этой камеры: рисуем только тонкую рамку её кадра
+                // без затуманивающей заливки, флажка и луча из точки наблюдения.
+                let frame_stroke = Stroke::new(1.2, color.gamma_multiply(0.75));
+                for k in 0..4 {
+                    draw_segment_3d(
+                        &clipped,
+                        &cam,
+                        &view,
+                        corners_w[k],
+                        corners_w[(k + 1) % 4],
+                        center,
+                        h,
+                        frame_stroke,
+                    );
+                }
+                continue;
+            }
 
             // Лёгкая полупрозрачная заливка передней грани пирамиды.
             let proj_face: Option<Vec<Pos2>> = corners_w
@@ -894,11 +1040,20 @@ pub fn draw_colorbar_hud(
     hi_label: &str,
     sample_color: impl Fn(f32) -> Color32,
 ) {
-    let bar_w = 140.0;
+    // Ширину плашки подбираем под заголовок и подписи шкалы, но не шире холста.
+    let title_galley =
+        painter.layout_no_wrap(title.to_owned(), font_semibold(10.5), p.text_secondary);
+    let lo_galley = painter.layout_no_wrap(lo_label.to_owned(), font_mono(9.5), p.text_muted);
+    let hi_galley = painter.layout_no_wrap(hi_label.to_owned(), font_mono(9.5), p.text_muted);
+    let labels_w = lo_galley.size().x + hi_galley.size().x + 20.0;
+    let needed_w = title_galley.size().x.max(labels_w) + 18.0;
+    let max_w = (rect.width() - 20.0).max(80.0);
+    let box_w = needed_w.max(168.0).min(max_w);
+    let bar_w = box_w - 18.0;
     let bar_h = 10.0;
     let box_rect = Rect::from_min_size(
         rect.left_bottom() + vec2(10.0, -56.0),
-        vec2(bar_w + 18.0, 44.0),
+        vec2(box_w, 44.0),
     );
     painter.rect_filled(box_rect, CornerRadius::ZERO, p.bg_panel.gamma_multiply(0.92));
     painter.rect_stroke(
@@ -907,11 +1062,9 @@ pub fn draw_colorbar_hud(
         Stroke::new(1.0, p.border_subtle),
         egui::StrokeKind::Inside,
     );
-    painter.text(
+    painter.galley(
         box_rect.left_top() + vec2(9.0, 5.0),
-        Align2::LEFT_TOP,
-        title,
-        font_semibold(10.5),
+        title_galley,
         p.text_secondary,
     );
     let bar_rect = Rect::from_min_size(box_rect.left_top() + vec2(9.0, 20.0), vec2(bar_w, bar_h));
@@ -931,18 +1084,15 @@ pub fn draw_colorbar_hud(
         Stroke::new(1.0, p.border_subtle),
         egui::StrokeKind::Outside,
     );
-    painter.text(
+    painter.galley(
         pos2(bar_rect.left(), bar_rect.bottom() + 2.0),
-        Align2::LEFT_TOP,
-        lo_label,
-        font_mono(9.5),
+        lo_galley,
         p.text_muted,
     );
-    painter.text(
-        pos2(bar_rect.right(), bar_rect.bottom() + 2.0),
-        Align2::RIGHT_TOP,
-        hi_label,
-        font_mono(9.5),
+    let hi_x = bar_rect.right() - hi_galley.size().x;
+    painter.galley(
+        pos2(hi_x, bar_rect.bottom() + 2.0),
+        hi_galley,
         p.text_muted,
     );
 }
@@ -992,6 +1142,73 @@ pub fn scene_toolbar_frame(p: &Palette) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_scene_test_bundle(
+        tag: &str,
+        f: f64,
+        cam1_rotation: [f64; 4],
+        cam1_translation: [f64; 3],
+    ) -> CalibrationBundle {
+        use lib_cv::calibration::load_calibration_bundle;
+
+        let [rx, ry, rz, rw] = cam1_rotation;
+        let [tx, ty, tz] = cam1_translation;
+        // Камера 0 в начале координат, камера 1 — с заданной позой (высоко/повёрнута)
+        // и собственными интринсиками/разрешением. Доска на глубине 160 мм.
+        let yaml = format!(
+            r#"export:
+  kind: rig_extrinsics
+  schema_version: 1
+  cameras:
+    - projection: {{type: pinhole}}
+      distortion: {{type: brown_conrady5, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}}
+      sensor: {{type: identity}}
+      intrinsics: {{fx: {f}, fy: {f}, cx: 640.0, cy: 430.0}}
+    - projection: {{type: pinhole}}
+      distortion: {{type: brown_conrady5, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0, iters: 8}}
+      sensor: {{type: identity}}
+      intrinsics: {{fx: 1400.0, fy: 1400.0, cx: 740.0, cy: 410.0}}
+  cam_se3_rig:
+    - rotation: [0.0, 0.0, 0.0, 1.0]
+      translation: [0.0, 0.0, 0.0]
+    - rotation: [{rx}, {ry}, {rz}, {rw}]
+      translation: [{tx}, {ty}, {tz}]
+  rig_se3_target:
+    - rotation: [0.0, 0.0, 0.0, 1.0]
+      translation: [-9.0, -6.0, 160.0]
+  mean_reproj_error: 0.5
+  per_cam_reproj_errors: [0.5, 0.5]
+metadata:
+  created_unix_sec: 0
+  target_summary: "Chessboard 11x8"
+  square_size_mm: 1.5
+  board_size_mm: [18.0, 13.5]
+  frame_step: 5
+  cameras:
+    - index: 0
+      video_name: cam0.avi
+      width: 1280
+      height: 860
+      fps: 30.0
+      start_time_in_seconds: 0.0
+    - index: 1
+      video_name: cam1.avi
+      width: 1400
+      height: 900
+      fps: 30.0
+      start_time_in_seconds: 0.0
+"#
+        );
+        let path = std::env::temp_dir().join(format!(
+            "forma_veridica_scene3d_{tag}_test_{}_{}.yaml",
+            std::process::id(),
+            f as u32
+        ));
+        std::fs::write(&path, yaml).expect("запись временного YAML");
+        let bundle = load_calibration_bundle(&path).expect("загрузка CalibrationBundle");
+        let _ = std::fs::remove_file(&path);
+        bundle
+    }
 
     const CENTER: Pos2 = pos2(400.0, 300.0);
 
@@ -1048,5 +1265,211 @@ mod tests {
             (c.x - (CENTER.x + 50.0)).abs() < 0.5 && (c.y - (CENTER.y + 20.0)).abs() < 0.5,
             "{c:?}"
         );
+    }
+
+    #[test]
+    fn cam0_preset_looks_along_positive_z_even_with_off_axis_scene_center() {
+        // Центр AABB сцены утянут вверх второй камерой, но «Из камеры 0» должен смотреть вдоль +Z.
+        let cam = OrbitCamera::preset(
+            ViewPreset::Cam0,
+            Point3::new(15.0, -45.0, 90.0),
+            120.0,
+            DEFAULT_SCENE_FOV_DEG,
+        );
+        assert!((cam.eye() - Point3::origin()).norm() < 1e-3);
+        let view = cam.view();
+        let (board_pos, depth) = cam
+            .project(&view, &Point3::new(0.0, 0.0, 160.0), CENTER, 600.0)
+            .expect("точка на оптической оси должна быть перед камерой");
+        assert!((board_pos - CENTER).length() < 1e-2, "{board_pos:?}");
+        assert!((depth - 160.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn calibration_cam0_camera_frames_boards_despite_elevated_second_camera() {
+        let make_bundle = |f: f64| {
+            load_scene_test_bundle("cam0", f, [0.0, 0.0, 0.0, 1.0], [0.0, 105.0, -45.0])
+        };
+
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let aspect = rect.width() / rect.height();
+
+        // Проверяем как телеобъектив (fx=3500), так и широкоугольный объектив (fx=600).
+        for f in [3500.0, 600.0] {
+            let bundle = make_bundle(f);
+            let (_, _, mean_board_z, board_size) =
+                CalibrationSceneState::compute_scene_bounds(&bundle);
+            let cam = CalibrationSceneState::camera_view(
+                &bundle,
+                0,
+                mean_board_z,
+                board_size,
+                aspect,
+            );
+            assert!((cam.eye() - Point3::origin()).norm() < 1e-3);
+
+            let view = cam.view();
+            // Центр доски (в районе оси +Z на глубине 160 мм) виден по центру кадра.
+            let (board_pos, depth) = cam
+                .project(&view, &Point3::new(0.0, 0.0, 160.0), rect.center(), rect.height())
+                .expect("доска должна проецироваться в кадр");
+            assert!(rect.contains(board_pos), "f={f}: {board_pos:?}");
+            assert!((board_pos - rect.center()).length() < 1e-2, "f={f}: {board_pos:?}");
+            assert!((depth - 160.0).abs() < 1e-2);
+
+            // Все 4 угла реального поля зрения камеры 0 помещаются в холст.
+            let (w_px, h_px, fx, fy, cx, cy) = camera_frustum_params(&bundle, 0);
+            let d = 30.0f64;
+            for (u, v) in [(0.0, 0.0), (w_px, 0.0), (w_px, h_px), (0.0, h_px)] {
+                let corner = Point3::new(
+                    ((u - cx) / fx * d) as f32,
+                    ((v - cy) / fy * d) as f32,
+                    d as f32,
+                );
+                let (pos, _) = cam
+                    .project(&view, &corner, rect.center(), rect.height())
+                    .expect("угол кадра должен проецироваться");
+                assert!(rect.contains(pos), "f={f}, corner=({u},{v}): {pos:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn camera_view_from_elevated_rotated_camera_frames_its_frustum() {
+        // Камера 1 высоко сверху, повёрнута оптической осью к доске на z = 160 мм
+        // и имеет крен 30° вокруг этой оси.
+        let eye = Point3::<f64>::new(0.0, -105.0, 45.0);
+        let look_at = Point3::<f64>::new(0.0, 0.0, 160.0);
+        let z_axis = (look_at - eye).normalize();
+        let down = Vector3::new(0.0, 1.0, 0.0);
+        let x_axis = down.cross(&z_axis).normalize();
+        let y_axis = z_axis.cross(&x_axis);
+        let rotation_matrix = nalgebra::Matrix3::from_rows(&[
+            x_axis.transpose(),
+            y_axis.transpose(),
+            z_axis.transpose(),
+        ]);
+        let base_rotation = nalgebra::UnitQuaternion::from_rotation_matrix(
+            &nalgebra::Rotation3::from_matrix_unchecked(rotation_matrix),
+        );
+        let roll = nalgebra::UnitQuaternion::from_axis_angle(
+            &nalgebra::Unit::new_normalize(Vector3::new(0.0, 0.0, 1.0)),
+            30.0_f64.to_radians(),
+        );
+        let rotation = roll * base_rotation;
+        let translation = -(rotation.to_rotation_matrix() * eye.coords);
+        let q = rotation.quaternion();
+        let bundle = load_scene_test_bundle(
+            "cam1_rotated",
+            1000.0,
+            [q.i, q.j, q.k, q.w],
+            [translation.x, translation.y, translation.z],
+        );
+
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let aspect = rect.width() / rect.height();
+        let (_, _, mean_board_z, board_size) =
+            CalibrationSceneState::compute_scene_bounds(&bundle);
+        let cam = CalibrationSceneState::camera_view(&bundle, 1, mean_board_z, board_size, aspect);
+
+        let rig_se3_cam = bundle.export.cam_se3_rig[1].inverse();
+        let expected_eye = Point3::new(0.0, -105.0, 45.0);
+        assert!((cam.eye() - expected_eye).norm() < 1e-2, "{:?}", cam.eye());
+
+        let view = cam.view();
+        // Точка на оптической оси камеры 1 проецируется в центр холста.
+        let axis64 = rig_se3_cam * Point3::new(0.0, 0.0, 160.0);
+        let axis_pt = Point3::new(axis64.x as f32, axis64.y as f32, axis64.z as f32);
+        let (axis_pos, axis_depth) = cam
+            .project(&view, &axis_pt, rect.center(), rect.height())
+            .expect("осевая точка должна быть перед камерой");
+        assert!((axis_pos - rect.center()).length() < 1e-2, "{axis_pos:?}");
+        assert!((axis_depth - 160.0).abs() < 1e-2, "{axis_depth}");
+
+        // Все 4 угла кадра камеры 1 помещаются в холст.
+        let (w_px, h_px, fx, fy, cx, cy) = camera_frustum_params(&bundle, 1);
+        let d = 30.0f64;
+        for (u, v) in [(0.0, 0.0), (w_px, 0.0), (w_px, h_px), (0.0, h_px)] {
+            let corner_cam = Point3::new((u - cx) / fx * d, (v - cy) / fy * d, d);
+            let corner64 = rig_se3_cam * corner_cam;
+            let corner = Point3::new(corner64.x as f32, corner64.y as f32, corner64.z as f32);
+            let (pos, _) = cam
+                .project(&view, &corner, rect.center(), rect.height())
+                .expect("угол кадра должен проецироваться");
+            assert!(rect.contains(pos), "corner=({u},{v}): {pos:?}");
+        }
+    }
+
+    #[test]
+    fn camera_view_falls_back_to_identity_for_out_of_range_camera() {
+        let bundle = load_scene_test_bundle(
+            "fallback",
+            1000.0,
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 105.0, -45.0],
+        );
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let aspect = rect.width() / rect.height();
+        let (_, _, mean_board_z, board_size) =
+            CalibrationSceneState::compute_scene_bounds(&bundle);
+        let cam = CalibrationSceneState::camera_view(&bundle, 99, mean_board_z, board_size, aspect);
+
+        // За пределами массива берётся тождественная камера в начале координат,
+        // смотрящая вдоль +Z на среднюю глубину досок.
+        assert!((cam.eye() - Point3::origin()).norm() < 1e-3);
+        assert!(
+            (cam.target - Point3::new(0.0, 0.0, 160.0)).norm() < 1e-2,
+            "{:?}",
+            cam.target
+        );
+        assert!(cam.fov_deg.is_finite());
+        assert!((10.0..=110.0).contains(&cam.fov_deg));
+
+        let view = cam.view();
+        let (pos, depth) = cam
+            .project(
+                &view,
+                &Point3::new(0.0, 0.0, 160.0),
+                rect.center(),
+                rect.height(),
+            )
+            .expect("осевая точка должна быть перед камерой");
+        assert!((pos - rect.center()).length() < 1e-2, "{pos:?}");
+        assert!((depth - 160.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn camera_view_uses_mean_board_depth_when_all_boards_are_behind_camera() {
+        // Камера 1 развёрнута на 180° вокруг Y: центры досок имеют z < 0
+        // в её СК, поэтому средняя глубина должна взяться из mean_board_z.
+        let bundle = load_scene_test_bundle(
+            "behind",
+            1000.0,
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        );
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let aspect = rect.width() / rect.height();
+        let (_, _, mean_board_z, board_size) =
+            CalibrationSceneState::compute_scene_bounds(&bundle);
+        assert!((mean_board_z - 160.0).abs() < 1e-3);
+
+        // Убеждаемся, что доски действительно позади выбранной камеры.
+        let board_center = Point3::new(0.0, 0.0, 160.0);
+        assert!((bundle.export.cam_se3_rig[1] * board_center).z < 0.0);
+
+        let cam = CalibrationSceneState::camera_view(&bundle, 1, mean_board_z, board_size, aspect);
+        assert!((cam.eye() - Point3::origin()).norm() < 1e-3);
+        // Цель на оптической оси на глубине fallback mean_board_z (160), а не 20.
+        let rig_se3_cam = bundle.export.cam_se3_rig[1].inverse();
+        let target64 = rig_se3_cam * Point3::new(0.0, 0.0, mean_board_z as f64);
+        let expected_target = Point3::new(target64.x as f32, target64.y as f32, target64.z as f32);
+        assert!(
+            (cam.target - expected_target).norm() < 1e-2,
+            "{:?}",
+            cam.target
+        );
+        assert!((cam.target.z + 160.0).abs() < 1e-2, "{:?}", cam.target);
+        assert!((10.0..=110.0).contains(&cam.fov_deg));
     }
 }

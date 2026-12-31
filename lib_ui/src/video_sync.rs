@@ -29,7 +29,7 @@ use lib_pipeline::config::CameraConfig;
 
 use crate::icons::{Icon, ghost_icon_button, icon_button};
 use crate::theme::{
-    Palette, camera_bar, caption, font_mono, font_semibold, mono_muted, muted,
+    Palette, camera_bar, caption, compact_button, font_mono, font_semibold, mono_muted, muted,
     precision_slider_f64,
 };
 use crate::utils::dynamic_image_to_color_image;
@@ -82,10 +82,26 @@ struct SyncSliderDrag {
     draft_sec: f64,
 }
 
+/// Логическое (эталонное) время камеры на общей временной оси.
+///
+/// Хранится отдельно от фактического PTS декодированного кадра (`player.current_time_sec`),
+/// чтобы квантование PTS, разные FPS, VFR-разрывы и ошибки seek у края клипа
+/// не накапливали дрейф относительных лагов `Δt` при работе с общим таймлайном.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LogicalSlot {
+    /// Точное целевое время камеры в `[0.0, max_seek_sec]`, с.
+    time_sec: f64,
+    /// Принять фактический PTS декодера в `time_sec`, когда завершится текущая
+    /// индивидуальная операция на карточке (`step_frames`, `seek_frame`, ползунок карточки).
+    /// Сбрасывается при любом общем синхронном действии.
+    adopt_decoded_on_idle: bool,
+}
+
 /// Набор асинхронных видеоплееров и состояние подсветки мишени.
 pub struct VideoSyncDeck {
     id_prefix: String,
     players: Vec<Option<AsyncVideoPlayer>>,
+    logical_slots: Vec<Option<LogicalSlot>>,
     cached_paths: Vec<PathBuf>,
     open_errors: Vec<Option<String>>,
     /// Оверлей-текстуры с отрисованной детекцией мишени (только при включённом тумблере).
@@ -108,6 +124,7 @@ impl VideoSyncDeck {
         Self {
             id_prefix: id_prefix.into(),
             players: Vec::new(),
+            logical_slots: Vec::new(),
             cached_paths: Vec::new(),
             open_errors: Vec::new(),
             overlay_textures: Vec::new(),
@@ -136,38 +153,58 @@ impl VideoSyncDeck {
     /// неизменившиеся пути сохраняют свои плееры и текущие кадры.
     pub fn sync_cameras(&mut self, ctx: &egui::Context, cameras: &[CameraConfig]) {
         let new_paths: Vec<PathBuf> = cameras.iter().map(|c| c.video_path.clone()).collect();
-        if new_paths == self.cached_paths && self.players.len() == new_paths.len() {
+        if new_paths == self.cached_paths
+            && self.players.len() == new_paths.len()
+            && self.logical_slots.len() == new_paths.len()
+        {
             return;
         }
 
-        let mut old_by_path: Vec<(PathBuf, Option<AsyncVideoPlayer>)> = self
+        let mut old_by_path: Vec<(PathBuf, Option<AsyncVideoPlayer>, Option<LogicalSlot>)> = self
             .cached_paths
             .drain(..)
             .zip(self.players.drain(..))
+            .zip(self.logical_slots.drain(..))
+            .map(|((path, player), logical)| (path, player, logical))
             .collect();
 
         let mut next_players = Vec::with_capacity(cameras.len());
+        let mut next_logical = Vec::with_capacity(cameras.len());
         let mut next_errors = Vec::with_capacity(cameras.len());
 
         for (i, cam) in cameras.iter().enumerate() {
             if cam.video_path.as_os_str().is_empty() {
                 next_players.push(None);
+                next_logical.push(None);
                 next_errors.push(None);
                 continue;
             }
-            if let Some(pos) = old_by_path.iter().position(|(p, _)| *p == cam.video_path) {
-                let (_, existing) = old_by_path.swap_remove(pos);
+            if let Some(pos) = old_by_path.iter().position(|(p, _, _)| *p == cam.video_path) {
+                let (_, existing, existing_logical) = old_by_path.swap_remove(pos);
                 next_players.push(existing);
+                next_logical.push(existing_logical);
                 next_errors.push(None);
             } else {
                 let tex_name = format!("{}_cam_{i}_{}", self.id_prefix, cam.video_path.display());
                 match AsyncVideoPlayer::open(&cam.video_path, cam.start_time_in_seconds, tex_name, ctx) {
                     Ok(player) => {
+                        let max_seek = player.meta.max_seek_sec.max(0.0);
+                        let init_t = initial_logical_time(
+                            cam.start_time_in_seconds,
+                            player.current_time_sec,
+                            max_seek,
+                            player.error.is_none(),
+                        );
                         next_players.push(Some(player));
+                        next_logical.push(Some(LogicalSlot {
+                            time_sec: init_t,
+                            adopt_decoded_on_idle: false,
+                        }));
                         next_errors.push(None);
                     }
                     Err(e) => {
                         next_players.push(None);
+                        next_logical.push(None);
                         next_errors.push(Some(e));
                     }
                 }
@@ -175,6 +212,7 @@ impl VideoSyncDeck {
         }
 
         self.players = next_players;
+        self.logical_slots = next_logical;
         self.open_errors = next_errors;
         self.cached_paths = new_paths;
         self.overlay_textures = (0..cameras.len()).map(|_| None).collect();
@@ -216,20 +254,33 @@ impl VideoSyncDeck {
     pub fn poll(&mut self, ctx: &egui::Context, cameras: &mut [CameraConfig]) -> bool {
         let mut any_changed = false;
         for (i, slot) in self.players.iter_mut().enumerate() {
-            if let Some(player) = slot
-                && player.poll(ctx)
-            {
-                if let Some(cam) = cameras.get_mut(i)
-                    && self.cached_paths.get(i) == Some(&cam.video_path)
-                {
-                    cam.start_time_in_seconds = player.current_time_sec;
-                }
+            let Some(player) = slot else { continue };
+            let got_frame = player.poll(ctx);
+            if got_frame {
                 // На новом кадре сразу убираем устаревший оверлей, чтобы показывался живой кадр.
                 if let Some(tex) = self.overlay_textures.get_mut(i) {
                     *tex = None;
                 }
                 if let Some(c) = self.overlay_corners.get_mut(i) {
                     *c = None;
+                }
+            }
+            // Принимаем фактический PTS декодера в логическое время ТОЛЬКО после
+            // завершения индивидуальной правки этой камеры (`adopt_decoded_on_idle`)
+            // и только когда декодер догнал последнюю команду (`!player.busy`).
+            // Общий таймлайн и синхронный шаг `logical_slots` квантованием PTS не переписывают.
+            if !player.busy
+                && let Some(Some(logical)) = self.logical_slots.get_mut(i)
+                && let Some(adopted) = resolve_idle_adoption(
+                    logical,
+                    player.current_time_sec,
+                    player.meta.max_seek_sec,
+                )
+            {
+                if let Some(cam) = cameras.get_mut(i)
+                    && self.cached_paths.get(i) == Some(&cam.video_path)
+                {
+                    cam.start_time_in_seconds = adopted;
                 }
                 any_changed = true;
             }
@@ -268,11 +319,11 @@ impl VideoSyncDeck {
     }
 
     /// Синхронный сдвиг всех открытых камер на единый шаг времени (по FPS опорной
-    /// камеры 0) с общим ограничением границ, чтобы относительные лаги `Δt`
-    /// сохранялись даже при разных FPS и у краёв клипов.
-    pub fn step_all(&mut self, delta_frames: i64) {
+    /// камеры 0) в логическом времени с общим ограничением границ, чтобы относительные
+    /// лаги `Δt` сохранялись без накопления дрейфа даже при разных FPS, VFR и у краёв клипов.
+    pub fn step_all(&mut self, delta_frames: i64) -> bool {
         if delta_frames == 0 {
-            return;
+            return false;
         }
         self.sync_drag = None;
         let ref_fps = self
@@ -289,85 +340,123 @@ impl VideoSyncDeck {
                     })
             })
             .unwrap_or(30.0);
-        let mut dt = delta_frames as f64 / ref_fps;
-
-        let mut max_fwd = f64::INFINITY;
-        let mut max_back = f64::INFINITY;
-        for player in self.players.iter().flatten() {
-            let base_t = player.target_time_sec();
-            max_fwd = max_fwd.min((player.meta.max_seek_sec - base_t).max(0.0));
-            max_back = max_back.min(base_t.max(0.0));
+        let raw_dt = delta_frames as f64 / ref_fps;
+        let states = self.logical_cam_states();
+        let Some(next_times) = step_logical_times(&states, raw_dt) else {
+            return false;
+        };
+        for ((slot, logical), next_t) in self
+            .players
+            .iter_mut()
+            .zip(self.logical_slots.iter_mut())
+            .zip(next_times)
+        {
+            if let (Some(player), Some(t)) = (slot, next_t) {
+                *logical = Some(LogicalSlot {
+                    time_sec: t,
+                    adopt_decoded_on_idle: false,
+                });
+                player.seek_time(t);
+            }
         }
-        if dt > 0.0 {
-            dt = dt.min(max_fwd);
-        } else {
-            dt = -(-dt).min(max_back);
-        }
-        if dt.abs() < 1e-6 {
-            return;
-        }
-        for player in self.players.iter_mut().flatten() {
-            let base_t = player.target_time_sec();
-            player.seek_time(base_t + dt);
-        }
+        true
     }
 
     /// Сбросить все камеры в `0.0` с.
     pub fn reset_all_to_zero(&mut self) {
         self.sync_drag = None;
-        for player in self.players.iter_mut().flatten() {
-            player.seek_time(0.0);
+        for (slot, logical) in self.players.iter_mut().zip(self.logical_slots.iter_mut()) {
+            if let Some(player) = slot {
+                *logical = Some(LogicalSlot {
+                    time_sec: 0.0,
+                    adopt_decoded_on_idle: false,
+                });
+                player.seek_time(0.0);
+            }
         }
     }
 
-    fn current_sync_range(&self) -> Option<SyncRange> {
-        let states: Vec<(f64, f64)> = self
-            .players
+    fn logical_time(&self, idx: usize) -> Option<f64> {
+        self.logical_slots
+            .get(idx)
+            .and_then(|slot| slot.as_ref())
+            .map(|slot| slot.time_sec)
+    }
+
+    fn logical_cam_states(&self) -> Vec<Option<(f64, f64)>> {
+        self.players
             .iter()
-            .flatten()
-            .map(|pl| (pl.target_time_sec(), pl.meta.max_seek_sec))
-            .collect();
+            .zip(self.logical_slots.iter())
+            .map(|(player, logical)| match (player, logical) {
+                (Some(pl), Some(l)) => Some((l.time_sec, pl.meta.max_seek_sec.max(0.0))),
+                (Some(pl), None) => Some((pl.target_time_sec(), pl.meta.max_seek_sec.max(0.0))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn current_sync_range(&self) -> Option<SyncRange> {
+        let states: Vec<(f64, f64)> = self.logical_cam_states().into_iter().flatten().collect();
         compute_sync_range(&states)
     }
 
     fn capture_sync_anchor(&self) -> Option<(Vec<Option<f64>>, f64)> {
-        let range = self.current_sync_range()?;
-        let base_times = self
-            .players
-            .iter()
-            .map(|slot| {
-                slot.as_ref()
-                    .map(|pl| (pl.target_time_sec() - range.current_sec).max(0.0))
-            })
-            .collect();
-        Some((base_times, range.span_sec))
+        let states = self.logical_cam_states();
+        build_sync_anchor(&states)
     }
 
     fn any_player_busy(&self) -> bool {
         self.players.iter().flatten().any(|pl| pl.busy)
     }
 
-    fn seek_all_from_anchor(&mut self, base_times: &[Option<f64>], pos_sec: f64, preview: bool) {
-        for (slot, base) in self.players.iter_mut().zip(base_times.iter()) {
-            if let (Some(player), Some(b)) = (slot, base) {
-                let target = (*b + pos_sec).clamp(0.0, player.meta.max_seek_sec);
+    fn seek_all_from_anchor(
+        &mut self,
+        base_times: &[Option<f64>],
+        span_sec: f64,
+        pos_sec: f64,
+        preview: bool,
+    ) -> bool {
+        let max_seeks: Vec<Option<f64>> = self
+            .players
+            .iter()
+            .map(|slot| slot.as_ref().map(|pl| pl.meta.max_seek_sec.max(0.0)))
+            .collect();
+        let targets = apply_sync_anchor(base_times, span_sec, pos_sec, &max_seeks);
+        let mut changed = false;
+        for ((slot, logical), target_opt) in self
+            .players
+            .iter_mut()
+            .zip(self.logical_slots.iter_mut())
+            .zip(targets)
+        {
+            if let (Some(player), Some(target)) = (slot, target_opt) {
+                let prev_t = logical.map(|l| l.time_sec);
+                if prev_t.is_none_or(|prev| (prev - target).abs() >= 1e-9) {
+                    changed = true;
+                }
+                *logical = Some(LogicalSlot {
+                    time_sec: target,
+                    adopt_decoded_on_idle: false,
+                });
                 if preview {
                     player.request_time_if_changed(target);
                 } else {
                     player.seek_time(target);
+                    changed = true;
                 }
             }
         }
+        changed
     }
 
-    /// Записать текущие времена плееров в `cameras[i].start_time_in_seconds`.
+    /// Записать текущие логические времена камер в `cameras[i].start_time_in_seconds`.
     /// Копирует только если путь камеры совпадает с открытым плеером (защита после swap).
     pub fn sync_offsets_into(&self, cameras: &mut [CameraConfig]) {
         for (i, cam) in cameras.iter_mut().enumerate() {
             if self.cached_paths.get(i) == Some(&cam.video_path)
-                && let Some(Some(player)) = self.players.get(i)
+                && let Some(t) = self.logical_time(i)
             {
-                cam.start_time_in_seconds = player.target_time_sec();
+                cam.start_time_in_seconds = t;
             }
         }
     }
@@ -375,9 +464,20 @@ impl VideoSyncDeck {
     /// Принудительно перемотать плееры к `cameras[i].start_time_in_seconds` (после загрузки YAML).
     pub fn seek_to_config_offsets(&mut self, cameras: &[CameraConfig]) {
         self.sync_drag = None;
-        for (cam, slot) in cameras.iter().zip(self.players.iter_mut()) {
+        for ((cam, slot), logical) in cameras
+            .iter()
+            .zip(self.players.iter_mut())
+            .zip(self.logical_slots.iter_mut())
+        {
             if let Some(player) = slot {
-                player.seek_time(cam.start_time_in_seconds);
+                let clamped = sanitize_time(cam.start_time_in_seconds, player.meta.max_seek_sec);
+                // При старте в 0.0 принимаем фактический PTS первого кадра (как при открытии),
+                // если поток начинается не с 0; для явного ненулевого офсета сохраняем точное значение YAML.
+                *logical = Some(LogicalSlot {
+                    time_sec: clamped,
+                    adopt_decoded_on_idle: clamped == 0.0,
+                });
+                player.seek_time(clamped);
             }
         }
     }
@@ -494,12 +594,7 @@ impl VideoSyncDeck {
             .sync_drag
             .as_ref()
             .and_then(|d| d.base_times.first().and_then(|&b| b).map(|b| b + d.draft_sec))
-            .or_else(|| {
-                self.players
-                    .first()
-                    .and_then(|s| s.as_ref())
-                    .map(|pl| pl.target_time_sec())
-            })
+            .or_else(|| self.logical_time(0))
             .unwrap_or(0.0);
 
         // 2. Сетка камер занимает ровно оставшуюся область без лишнего скролла.
@@ -571,6 +666,11 @@ impl VideoSyncDeck {
         if was_scrubbing && !now_scrubbing && self.show_target_overlay {
             // Сразу запускаем детекцию мишени на следующем кадре после отпускания ползунка.
             ui.ctx().request_repaint();
+        }
+        // Держим `cameras[i].start_time_in_seconds` синхронными с логическим временем
+        // на том же кадре (не дожидаясь декодера и не затирая квантованным PTS).
+        if actions.offsets_changed {
+            self.sync_offsets_into(cameras);
         }
 
         actions
@@ -687,24 +787,20 @@ impl VideoSyncDeck {
                                     ("+10", 10),
                                     ("+100", 100),
                                 ] {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(label)
-                                                    .font(font_mono(11.0))
-                                                    .color(p.text_primary),
-                                            )
-                                            .fill(p.bg_card)
-                                            .stroke(Stroke::new(1.0, p.border_subtle))
-                                            .corner_radius(CornerRadius::ZERO)
-                                            .min_size(vec2(32.0, 20.0)),
-                                        )
+                                    if compact_button(
+                                        ui,
+                                        p,
+                                        label,
+                                        font_mono(11.0),
+                                        vec2(32.0, 22.0),
+                                        p.bg_card,
+                                    )
                                         .on_hover_text(
                                             "Сдвинуть все камеры одновременно с сохранением лага Δt",
                                         )
                                         .clicked()
+                                        && self.step_all(delta)
                                     {
-                                        self.step_all(delta);
                                         actions.offsets_changed = true;
                                     }
                                 }
@@ -712,18 +808,14 @@ impl VideoSyncDeck {
                         });
 
                     ui.separator();
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Сброс t₀")
-                                    .size(11.5)
-                                    .color(p.text_secondary),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(CornerRadius::ZERO)
-                            .min_size(vec2(0.0, 24.0)),
-                        )
+                    if compact_button(
+                        ui,
+                        p,
+                        "Сброс t₀",
+                        egui::FontId::proportional(11.5),
+                        vec2(0.0, 24.0),
+                        Color32::TRANSPARENT,
+                    )
                         .on_hover_text("Вернуть все камеры в 0.000 с (сбросит относительные лаги)")
                         .clicked()
                     {
@@ -800,8 +892,10 @@ impl VideoSyncDeck {
                                     let s = slider_val.clamp(0.0, drag.span_sec);
                                     drag.draft_sec = s;
                                     let base_times = drag.base_times.clone();
-                                    if !self.any_player_busy() {
-                                        self.seek_all_from_anchor(&base_times, s, true);
+                                    let span_sec = drag.span_sec;
+                                    if !self.any_player_busy()
+                                        && self.seek_all_from_anchor(&base_times, span_sec, s, true)
+                                    {
                                         actions.offsets_changed = true;
                                     }
                                 }
@@ -813,8 +907,9 @@ impl VideoSyncDeck {
                                     .or_else(|| self.capture_sync_anchor());
                                 if let Some((base_times, span_sec)) = anchor {
                                     let s = slider_val.clamp(0.0, span_sec);
-                                    self.seek_all_from_anchor(&base_times, s, false);
-                                    actions.offsets_changed = true;
+                                    if self.seek_all_from_anchor(&base_times, span_sec, s, false) {
+                                        actions.offsets_changed = true;
+                                    }
                                 }
                             } else if self.sync_drag.is_some() {
                                 self.sync_drag = None;
@@ -953,31 +1048,54 @@ impl VideoSyncDeck {
                 .show_separator_line(false)
                 .show(&mut card_ui, |ui| {
                     ui.add_space(4.0);
-                    let Some(Some(player)) = self.players.get_mut(idx) else {
+                    let (Some(Some(player)), Some(Some(logical))) = (
+                        self.players.get_mut(idx),
+                        self.logical_slots.get_mut(idx),
+                    ) else {
                         return;
                     };
-                    let max_time = player.meta.max_seek_sec.max(0.001);
+                    let max_seek = player.meta.max_seek_sec.max(0.0);
+                    let max_time = max_seek.max(0.001);
                     let draft_id = Id::unique((&self.id_prefix, "slider_draft", idx));
                     let draft = ui
                         .ctx()
                         .data_mut(|d| *d.get_temp_mut_or_default::<Option<f64>>(draft_id));
-                    let base_display = sync_preview_t.unwrap_or_else(|| player.target_time_sec());
+                    let base_display = sync_preview_t.unwrap_or(logical.time_sec);
                     let mut requested = draft.unwrap_or(base_display).clamp(0.0, max_time);
                     let mut live_display = requested;
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
+                        let mut step_delta = 0i64;
                         if icon_button(ui, p, Icon::FastBack, false, "-10 кадров").clicked() {
-                            player.step_frames(-10);
+                            step_delta = -10;
                         }
                         if icon_button(ui, p, Icon::StepBack, false, "-1 кадр").clicked() {
-                            player.step_frames(-1);
+                            step_delta = -1;
                         }
                         if icon_button(ui, p, Icon::StepForward, false, "+1 кадр").clicked() {
-                            player.step_frames(1);
+                            step_delta = 1;
                         }
                         if icon_button(ui, p, Icon::FastForward, false, "+10 кадров").clicked() {
-                            player.step_frames(10);
+                            step_delta = 10;
+                        }
+                        if step_delta != 0 {
+                            let fps = if player.meta.fps.is_finite() && player.meta.fps > 0.0 {
+                                player.meta.fps as f64
+                            } else {
+                                30.0
+                            };
+                            let base_t = card_step_base_time(
+                                *logical,
+                                player.current_time_sec,
+                                max_seek,
+                                player.busy,
+                            );
+                            logical.time_sec = (base_t + step_delta as f64 / fps).clamp(0.0, max_seek);
+                            logical.adopt_decoded_on_idle = true;
+                            live_display = logical.time_sec;
+                            player.step_frames(step_delta);
+                            actions.offsets_changed = true;
                         }
 
                         let slider_w = (ui.available_width() - 8.0).max(60.0);
@@ -993,12 +1111,18 @@ impl VideoSyncDeck {
                                 player.request_time_if_changed(requested);
                             }
                         } else if released {
-                            live_display = requested;
-                            player.seek_time(requested);
+                            let clamped = requested.clamp(0.0, max_seek);
+                            live_display = clamped;
+                            logical.time_sec = clamped;
+                            logical.adopt_decoded_on_idle = true;
+                            player.seek_time(clamped);
                             ui.ctx().data_mut(|d| d.insert_temp(draft_id, None::<f64>));
                             actions.offsets_changed = true;
                         } else if draft.is_some() {
                             ui.ctx().data_mut(|d| d.insert_temp(draft_id, None::<f64>));
+                            logical.adopt_decoded_on_idle = false;
+                            live_display = logical.time_sec;
+                            player.seek_time(logical.time_sec);
                         }
                     });
 
@@ -1008,16 +1132,24 @@ impl VideoSyncDeck {
                         let mut t_edit = live_display;
                         let t_resp = ui.add(
                             DragValue::new(&mut t_edit)
-                                .range(0.0..=player.meta.max_seek_sec.max(0.0))
+                                .range(0.0..=max_seek)
                                 .speed(0.01)
                                 .fixed_decimals(3)
                                 .suffix(" с"),
                         );
                         if t_resp.changed() {
-                            player.seek_time(t_edit);
-                            cam.start_time_in_seconds = t_edit;
+                            let clamped = t_edit.clamp(0.0, max_seek);
+                            logical.time_sec = clamped;
+                            logical.adopt_decoded_on_idle = false;
+                            live_display = clamped;
+                            player.seek_time(clamped);
+                            cam.start_time_in_seconds = clamped;
                             actions.offsets_changed = true;
                         }
+                        t_resp.on_hover_text(format!(
+                            "Фактический PTS показанного кадра: {:.3} с",
+                            player.current_time_sec
+                        ));
 
                         let mut frame_edit = player.current_frame;
                         let max_frame = player.meta.total_frames.saturating_sub(1);
@@ -1027,7 +1159,15 @@ impl VideoSyncDeck {
                                 .prefix("#"),
                         );
                         if f_resp.changed() {
+                            let fps = if player.meta.fps.is_finite() && player.meta.fps > 0.0 {
+                                player.meta.fps as f64
+                            } else {
+                                30.0
+                            };
+                            logical.time_sec = (frame_edit as f64 / fps).clamp(0.0, max_seek);
+                            logical.adopt_decoded_on_idle = true;
                             player.seek_frame(frame_edit);
+                            actions.offsets_changed = true;
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1048,6 +1188,30 @@ impl VideoSyncDeck {
                                         .color(p.err),
                                 )
                                 .on_hover_text(err);
+                            } else if !player.busy
+                                && self.sync_drag.is_none()
+                                && !self.card_slider_dragging
+                            {
+                                let frame_dt = if player.meta.fps.is_finite() && player.meta.fps > 0.0 {
+                                    1.0 / player.meta.fps as f64
+                                } else {
+                                    1.0 / 30.0
+                                };
+                                let skew = player.current_time_sec - live_display;
+                                if skew.abs() > frame_dt * 1.5 {
+                                    ui.label(
+                                        RichText::new("разрыв PTS")
+                                            .size(11.0)
+                                            .color(p.warn),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Показанный кадр ({:.3} с) отличается от цели ({:.3} с) на {:+.0} мс — \
+                                         возможен разрыв VFR или конец видеопотока",
+                                        player.current_time_sec,
+                                        live_display,
+                                        skew * 1000.0
+                                    ));
+                                }
                             }
                         });
                     });
@@ -1107,6 +1271,67 @@ fn styled_timeline_slider(
     precision_slider_f64(ui, p, value, range, width)
 }
 
+/// Приводит произвольное (в том числе невалидное NaN/Inf) время в `[0.0, max_t]`.
+fn sanitize_time(t: f64, max_t: f64) -> f64 {
+    let max_clamped = if max_t.is_finite() { max_t.max(0.0) } else { 0.0 };
+    if t.is_finite() {
+        t.clamp(0.0, max_clamped)
+    } else {
+        0.0
+    }
+}
+
+/// Выбирает начальное логическое время при открытии видео:
+/// если начальный seek к `requested_start > 0` успешен — сохраняет точный офсет конфига,
+/// иначе (старт в 0 или ошибка seek) берёт фактический PTS открытого кадра.
+fn initial_logical_time(
+    requested_start: f64,
+    decoded_pts: f64,
+    max_seek: f64,
+    seek_ok: bool,
+) -> f64 {
+    let req = sanitize_time(requested_start, max_seek);
+    if seek_ok && req > 0.0 {
+        req
+    } else {
+        sanitize_time(decoded_pts, max_seek)
+    }
+}
+
+/// Опорное время для индивидуального шага карточки `step_frames`:
+/// пока декодер занят предыдущей командой (включая общий seek), воркер применит шаг
+/// поверх неё — отталкиваемся от `logical.time_sec`, а не от устаревшего `current_pts`.
+fn card_step_base_time(
+    logical: LogicalSlot,
+    current_pts: f64,
+    max_seek: f64,
+    player_busy: bool,
+) -> f64 {
+    if player_busy || logical.adopt_decoded_on_idle {
+        sanitize_time(logical.time_sec, max_seek)
+    } else {
+        sanitize_time(current_pts, max_seek)
+    }
+}
+
+/// Завершает отложенное принятие фактического PTS декодера после индивидуальной
+/// операции на карточке (`adopt_decoded_on_idle`). Возвращает `Some(new_t)`, если
+/// логическое время действительно изменилось и конфиг нужно обновить.
+fn resolve_idle_adoption(
+    logical: &mut LogicalSlot,
+    current_pts: f64,
+    max_seek: f64,
+) -> Option<f64> {
+    if !logical.adopt_decoded_on_idle {
+        return None;
+    }
+    let adopted = sanitize_time(current_pts, max_seek);
+    let changed = (logical.time_sec - adopted).abs() >= 1e-9;
+    logical.time_sec = adopted;
+    logical.adopt_decoded_on_idle = false;
+    changed.then_some(adopted)
+}
+
 /// Считает общий синхронный диапазон `[0 .. span_sec]` и текущую позицию `current_sec`
 /// по набору пар `(current_time_sec, max_seek_sec)` всех открытых камер.
 fn compute_sync_range(cam_states: &[(f64, f64)]) -> Option<SyncRange> {
@@ -1116,8 +1341,8 @@ fn compute_sync_range(cam_states: &[(f64, f64)]) -> Option<SyncRange> {
     let mut back_headroom = f64::INFINITY;
     let mut fwd_headroom = f64::INFINITY;
     for &(t, max_t) in cam_states {
-        let max_clamped = max_t.max(0.0);
-        let t_clamped = t.clamp(0.0, max_clamped);
+        let max_clamped = if max_t.is_finite() { max_t.max(0.0) } else { 0.0 };
+        let t_clamped = sanitize_time(t, max_clamped);
         back_headroom = back_headroom.min(t_clamped);
         fwd_headroom = fwd_headroom.min((max_clamped - t_clamped).max(0.0));
     }
@@ -1126,6 +1351,81 @@ fn compute_sync_range(cam_states: &[(f64, f64)]) -> Option<SyncRange> {
         current_sec: back_headroom.clamp(0.0, span),
         span_sec: span,
     })
+}
+
+/// Фиксирует базовые смещения `base_times` и общую длину диапазона `span_sec`
+/// по логическим парам `(time_sec, max_seek_sec)` всех открытых камер.
+fn build_sync_anchor(cam_states: &[Option<(f64, f64)>]) -> Option<(Vec<Option<f64>>, f64)> {
+    let active: Vec<(f64, f64)> = cam_states.iter().copied().flatten().collect();
+    let range = compute_sync_range(&active)?;
+    let base_times = cam_states
+        .iter()
+        .map(|slot| {
+            slot.map(|(t, max_t)| {
+                let clamped = sanitize_time(t, max_t);
+                (clamped - range.current_sec).max(0.0)
+            })
+        })
+        .collect();
+    Some((base_times, range.span_sec))
+}
+
+/// Вычисляет целевые логические времена всех камер для позиции `pos_sec` на общем таймлайне.
+fn apply_sync_anchor(
+    base_times: &[Option<f64>],
+    span_sec: f64,
+    pos_sec: f64,
+    max_seeks: &[Option<f64>],
+) -> Vec<Option<f64>> {
+    let s = sanitize_time(pos_sec, span_sec);
+    base_times
+        .iter()
+        .zip(max_seeks.iter())
+        .map(|(base, max_t)| match (base, max_t) {
+            (Some(b), Some(m)) => Some(sanitize_time(*b + s, *m)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Сдвигает все открытые камеры на единое `delta_sec` с общим ограничением границ,
+/// гарантирующим сохранение относительных лагов `Δt`.
+fn step_logical_times(
+    cam_states: &[Option<(f64, f64)>],
+    delta_sec: f64,
+) -> Option<Vec<Option<f64>>> {
+    if !delta_sec.is_finite() {
+        return None;
+    }
+    let mut max_fwd = f64::INFINITY;
+    let mut max_back = f64::INFINITY;
+    let mut any_open = false;
+    for &(t, max_t) in cam_states.iter().flatten() {
+        any_open = true;
+        let max_clamped = if max_t.is_finite() { max_t.max(0.0) } else { 0.0 };
+        let t_clamped = sanitize_time(t, max_clamped);
+        max_fwd = max_fwd.min((max_clamped - t_clamped).max(0.0));
+        max_back = max_back.min(t_clamped);
+    }
+    if !any_open {
+        return None;
+    }
+    let dt = if delta_sec > 0.0 {
+        delta_sec.min(max_fwd)
+    } else {
+        -(-delta_sec).min(max_back)
+    };
+    if dt.abs() < 1e-9 {
+        return None;
+    }
+    Some(
+        cam_states
+            .iter()
+            .map(|slot| {
+                slot.map(|(t, max_t)| sanitize_time(sanitize_time(t, max_t) + dt, max_t))
+            })
+            .collect(),
+    )
 }
 
 /// Выбирает раскладку сетки `(cols, rows)`, максимизирующую видимую площадь кадра видео
@@ -1251,5 +1551,144 @@ mod tests {
         let r0 = compute_sync_range(&[(0.0, 10.0), (10.0, 10.0)]).expect("range0");
         assert_eq!(r0.current_sec, 0.0);
         assert_eq!(r0.span_sec, 0.0);
+    }
+
+    #[test]
+    fn step_logical_times_has_zero_drift_across_mixed_fps_and_quantization() {
+        // Камера 0: 60 fps, камера 1: 30 fps (ранее при +1 кадре по 60 fps камера 1
+        // застревала на кадре 0 навсегда из-за округления PTS в ближайший кадр).
+        // Камера 2: 25 fps (ранее на каждом +1 уезжала вперёд на +6.7 мс).
+        let fps = [60.0_f64, 30.0_f64, 25.0_f64];
+        let max_seeks = [20.0, 20.0, 20.0];
+        let mut logical = [Some(0.5), Some(1.75), Some(0.2)];
+        let init_lag_1 = logical[1].unwrap() - logical[0].unwrap();
+        let init_lag_2 = logical[2].unwrap() - logical[0].unwrap();
+        let dt = 1.0 / fps[0];
+
+        for _ in 0..120 {
+            let states: Vec<Option<(f64, f64)>> = logical
+                .iter()
+                .zip(max_seeks.iter())
+                .map(|(t, &m)| t.map(|v| (v, m)))
+                .collect();
+            let next = step_logical_times(&states, dt).expect("step");
+            logical.copy_from_slice(&next[..3]);
+        }
+
+        let t0 = logical[0].unwrap();
+        let t1 = logical[1].unwrap();
+        let t2 = logical[2].unwrap();
+        assert!((t0 - 2.5).abs() < 1e-9);
+        assert!(((t1 - t0) - init_lag_1).abs() < 1e-12);
+        assert!(((t2 - t0) - init_lag_2).abs() < 1e-12);
+
+        // При декодировании в ближайший кадр каждая камера попадает на правильный кадр,
+        // а не застревает и не убегает.
+        let decoded_0 = (t0 * fps[0]).round() / fps[0];
+        let decoded_1 = (t1 * fps[1]).round() / fps[1];
+        let decoded_2 = (t2 * fps[2]).round() / fps[2];
+        assert!((decoded_0 - 2.5).abs() <= 0.5 / fps[0] + 1e-9);
+        assert!((decoded_1 - 3.75).abs() <= 0.5 / fps[1] + 1e-9);
+        assert!((decoded_2 - 2.2).abs() <= 0.5 / fps[2] + 1e-9);
+    }
+
+    #[test]
+    fn repeated_shared_timeline_seeks_preserve_exact_lags_and_clamp_boundaries() {
+        let max_seeks = [Some(10.0), None, Some(12.0), Some(9.5)];
+        let mut logical = vec![Some(1.2), None, Some(2.7), Some(0.4)];
+        let lag_2 = 2.7 - 1.2;
+        let lag_3 = 0.4 - 1.2;
+
+        // Серия прыжков по общему таймлайну, включая оба края (0.0 и span_sec).
+        for pos in [0.0, 4.321, 99.0, 0.0, 7.5, 2.123] {
+            let states: Vec<Option<(f64, f64)>> = logical
+                .iter()
+                .zip(max_seeks.iter())
+                .map(|(t, m)| t.zip(*m))
+                .collect();
+            let (base, span) = build_sync_anchor(&states).expect("anchor");
+            logical = apply_sync_anchor(&base, span, pos, &max_seeks);
+            let t0 = logical[0].unwrap();
+            let t2 = logical[2].unwrap();
+            let t3 = logical[3].unwrap();
+            assert!(logical[1].is_none());
+            assert!(((t2 - t0) - lag_2).abs() < 1e-12);
+            assert!(((t3 - t0) - lag_3).abs() < 1e-12);
+            assert!((0.0..=10.0).contains(&t0));
+            assert!((0.0..=12.0).contains(&t2));
+            assert!((0.0..=9.5).contains(&t3));
+        }
+    }
+
+    #[test]
+    fn step_logical_times_clamps_symmetrically_at_both_ends() {
+        // Камера 0 на 1.0/10.0, камера 1 на 9.5/10.0 (запас вперёд 0.5, назад 1.0).
+        let states = [Some((1.0, 10.0)), Some((9.5, 10.0))];
+        let fwd = step_logical_times(&states, 5.0).expect("fwd");
+        assert!((fwd[0].unwrap() - 1.5).abs() < 1e-12);
+        assert!((fwd[1].unwrap() - 10.0).abs() < 1e-12);
+
+        // Дальше вперёд сдвиг невозможен — лаг не ломается.
+        let at_end = [Some((1.5, 10.0)), Some((10.0, 10.0))];
+        assert!(step_logical_times(&at_end, 1.0).is_none());
+
+        let back = step_logical_times(&states, -5.0).expect("back");
+        assert!((back[0].unwrap() - 0.0).abs() < 1e-12);
+        assert!((back[1].unwrap() - 8.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn card_step_while_busy_uses_logical_target_not_stale_decoded_pts() {
+        // После общего +100 (с 1.0 до 4.333) декодер ещё занят и показывает старый кадр 1.0.
+        let slot = LogicalSlot {
+            time_sec: 4.333,
+            adopt_decoded_on_idle: false,
+        };
+        assert!((card_step_base_time(slot, 1.0, 20.0, true) - 4.333).abs() < 1e-12);
+
+        // Когда декодер свободен, индивидуальный шаг отталкивается от фактического кадра,
+        // как и `VideoPlayer::rewind_forward`.
+        assert!((card_step_base_time(slot, 4.300, 20.0, false) - 4.300).abs() < 1e-12);
+    }
+
+    #[test]
+    fn idle_adoption_reverts_tentative_step_on_error_and_skips_unchanged_error() {
+        let mut slot = LogicalSlot {
+            time_sec: 9.967,
+            adopt_decoded_on_idle: true,
+        };
+        // Шаг на краю клипа упал с EOF — возвращаем logical к фактическому последнему кадру 9.933.
+        let adopted = resolve_idle_adoption(&mut slot, 9.933, 9.967);
+        assert_eq!(adopted, Some(9.933));
+        assert!(!slot.adopt_decoded_on_idle);
+        assert!((slot.time_sec - 9.933).abs() < 1e-12);
+
+        // Если логическое время не изменилось и команда упала — лишнего dirty не создаём.
+        let mut same = LogicalSlot {
+            time_sec: 5.0,
+            adopt_decoded_on_idle: true,
+        };
+        assert_eq!(resolve_idle_adoption(&mut same, 5.0, 10.0), None);
+        assert!(!same.adopt_decoded_on_idle);
+    }
+
+    #[test]
+    fn initial_logical_time_falls_back_to_decoded_pts_on_seek_error_or_zero() {
+        assert!((initial_logical_time(2.5, 2.48, 10.0, true) - 2.5).abs() < 1e-12);
+        assert!((initial_logical_time(2.5, 0.0, 10.0, false) - 0.0).abs() < 1e-12);
+        assert!((initial_logical_time(0.0, 0.066, 10.0, true) - 0.066).abs() < 1e-12);
+    }
+
+    #[test]
+    fn non_finite_offsets_from_unchecked_yaml_are_sanitized() {
+        let states = [Some((f64::NAN, 10.0)), Some((f64::INFINITY, 10.0))];
+        let r = compute_sync_range(&[(f64::NAN, 10.0), (2.0, 10.0)]).expect("range");
+        assert_eq!(r.current_sec, 0.0);
+        assert!((r.span_sec - 8.0).abs() < 1e-12);
+
+        let (base, span) = build_sync_anchor(&states).expect("anchor");
+        assert_eq!(base, vec![Some(0.0), Some(0.0)]);
+        assert!((span - 10.0).abs() < 1e-12);
+        assert!(step_logical_times(&states, f64::NAN).is_none());
     }
 }

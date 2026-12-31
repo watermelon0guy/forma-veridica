@@ -83,7 +83,8 @@ impl AsyncVideoPlayer {
     ) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = channel::<DecoderCmd>();
         let (frame_tx, frame_rx) = channel::<Result<DecodedFrame, (u64, String)>>();
-        let (meta_tx, meta_rx) = channel::<Result<(VideoMeta, DecodedFrame), String>>();
+        let (meta_tx, meta_rx) =
+            channel::<Result<(VideoMeta, DecodedFrame, Option<String>), String>>();
 
         let ctx_bg = ctx.clone();
         let path_buf = path.to_path_buf();
@@ -97,9 +98,12 @@ impl AsyncVideoPlayer {
                     return;
                 }
             };
-            if initial_time_sec > 0.0 {
+            let mut initial_error = None;
+            if initial_time_sec.is_finite() && initial_time_sec > 0.0 {
                 let clamped = initial_time_sec.clamp(0.0, player.max_seek_time_seconds());
-                let _ = player.seek_to_time(clamped);
+                if let Err(e) = player.seek_to_time(clamped) {
+                    initial_error = Some(format!("{e}"));
+                }
             }
             let (w, h) = player.size();
             let fps = player.nominal_fps();
@@ -120,7 +124,7 @@ impl AsyncVideoPlayer {
                 color: dynamic_image_to_color_image(&img),
                 image: img,
             };
-            if meta_tx.send(Ok((meta, initial))).is_err() {
+            if meta_tx.send(Ok((meta, initial, initial_error))).is_err() {
                 return;
             }
             ctx_bg.request_repaint();
@@ -204,7 +208,7 @@ impl AsyncVideoPlayer {
             }
         });
 
-        let (meta, initial) = meta_rx
+        let (meta, initial, initial_error) = meta_rx
             .recv()
             .map_err(|_| "Поток видеодекодера завершился при открытии".to_owned())??;
 
@@ -219,7 +223,7 @@ impl AsyncVideoPlayer {
             current_frame: initial.frame_idx,
             frame_revision: 1,
             busy: false,
-            error: None,
+            error: initial_error,
             tex_name,
             last_requested_time: None,
             last_sent_seq: 0,
@@ -256,10 +260,10 @@ impl AsyncVideoPlayer {
     /// Запрос времени для непрерывного проигрывания (сравнивает уже клампированное время,
     /// чтобы не спамить декодер у конца клипа).
     pub fn request_time_if_changed(&mut self, seconds: f64) {
-        if !seconds.is_finite() || seconds < 0.0 || seconds > self.meta.duration_sec {
+        if !seconds.is_finite() {
             return;
         }
-        let clamped = seconds.clamp(0.0, self.meta.max_seek_sec);
+        let clamped = seconds.clamp(0.0, self.meta.max_seek_sec.max(0.0));
         if self
             .last_requested_time
             .is_some_and(|prev| (prev - clamped).abs() < 1e-6)
@@ -313,11 +317,14 @@ impl AsyncVideoPlayer {
                 }
                 Ok(Err((seq, e))) => {
                     self.busy = seq < self.last_sent_seq;
+                    // После ошибки не дедуплицируем повторную попытку seek на то же время.
+                    self.last_requested_time = None;
                     self.error = Some(e);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.busy = false;
+                    self.last_requested_time = None;
                     self.error = Some("Поток видеодекодера завершился".to_owned());
                     break;
                 }

@@ -1,3 +1,6 @@
 /target
 .zed
 .direnv/
+/result
+/result-*
+/dist

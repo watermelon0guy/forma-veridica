@@ -6,9 +6,9 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align, Button, Color32, Context, CornerRadius, DragValue, FontData, FontDefinitions,
-    FontFamily, FontId, Frame, Id, Layout, Margin, Response, RichText, Sense, Stroke, StrokeKind,
-    Style, TextStyle, Ui, Vec2, Visuals, pos2, vec2,
+    self, Align, Color32, Context, CornerRadius, DragValue, FontData, FontDefinitions, FontFamily,
+    FontId, Frame, Id, Layout, Margin, Response, RichText, Sense, Stroke, StrokeKind, Style,
+    TextStyle, Ui, Vec2, Visuals, pos2, vec2,
 };
 use lib_cv::calibration::QualityStatus;
 use serde::{Deserialize, Serialize};
@@ -424,7 +424,8 @@ pub fn apply_theme(ctx: &Context, mode: ThemeMode, accent: AccentPreset) {
 
     visuals.widgets.hovered.bg_fill = p.bg_hover;
     visuals.widgets.hovered.weak_bg_fill = p.bg_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
+    // Акцентная рамка делает hover заметным и у стандартных виджетов egui.
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
     visuals.widgets.hovered.corner_radius = radius_ctrl;
     visuals.widgets.hovered.expansion = 0.0;
@@ -684,67 +685,277 @@ pub fn camera_bar(ui: &mut Ui, color: Color32) {
     }
 }
 
+/// Цвета одного состояния кнопки.
+#[derive(Clone, Copy)]
+struct ButtonStateColors {
+    fill: Color32,
+    border: Color32,
+    fg: Color32,
+}
+
+/// Набор цветов состояний кнопки для `styled_button`.
+#[derive(Clone, Copy)]
+struct ButtonColors {
+    idle: ButtonStateColors,
+    hover: ButtonStateColors,
+    active: ButtonStateColors,
+    disabled: ButtonStateColors,
+}
+
+impl ButtonColors {
+    fn primary(p: &Palette) -> Self {
+        Self {
+            idle: ButtonStateColors {
+                fill: p.accent_fill,
+                border: p.accent,
+                fg: p.accent_on,
+            },
+            hover: ButtonStateColors {
+                fill: p.accent_hover,
+                border: p.accent_on,
+                fg: p.accent_on,
+            },
+            active: ButtonStateColors {
+                fill: match p.mode {
+                    ThemeMode::Dark => p.accent_fill.gamma_multiply(0.82),
+                    ThemeMode::Light => p.accent_hover.gamma_multiply(0.85),
+                },
+                border: p.accent_on,
+                fg: p.accent_on,
+            },
+            disabled: ButtonStateColors {
+                fill: p.bg_input,
+                border: p.border_strong,
+                fg: p.text_primary,
+            },
+        }
+    }
+
+    fn secondary(p: &Palette) -> Self {
+        let idle = ButtonStateColors {
+            fill: p.bg_input,
+            border: p.border_strong,
+            fg: p.text_primary,
+        };
+        Self {
+            idle,
+            hover: ButtonStateColors {
+                fill: p.bg_hover,
+                border: p.accent,
+                fg: p.text_primary,
+            },
+            active: ButtonStateColors {
+                fill: p.bg_active,
+                border: p.accent,
+                fg: p.text_primary,
+            },
+            disabled: idle,
+        }
+    }
+
+    fn danger(p: &Palette) -> Self {
+        let idle = ButtonStateColors {
+            fill: p.err_soft,
+            border: p.err,
+            fg: p.err,
+        };
+        Self {
+            idle,
+            hover: ButtonStateColors {
+                fill: match p.mode {
+                    ThemeMode::Dark => p.err.gamma_multiply(0.70),
+                    ThemeMode::Light => p.err,
+                },
+                border: p.err,
+                fg: p.accent_on,
+            },
+            active: ButtonStateColors {
+                fill: match p.mode {
+                    ThemeMode::Dark => p.err.gamma_multiply(0.55),
+                    ThemeMode::Light => p.err.gamma_multiply(0.82),
+                },
+                border: p.err,
+                fg: p.accent_on,
+            },
+            disabled: idle,
+        }
+    }
+
+    fn compact(p: &Palette, fill_idle: Color32) -> Self {
+        let idle = ButtonStateColors {
+            fill: fill_idle,
+            border: p.border_subtle,
+            fg: p.text_primary,
+        };
+        Self {
+            idle,
+            hover: ButtonStateColors {
+                fill: p.bg_hover,
+                border: p.accent,
+                fg: p.text_primary,
+            },
+            active: ButtonStateColors {
+                fill: p.bg_active,
+                border: p.accent,
+                fg: p.text_primary,
+            },
+            disabled: idle,
+        }
+    }
+}
+
+/// Единый рендер кнопки с прямым рисованием через `Painter` и `StrokeKind::Inside`.
+/// Состояние определяется по `Response`, поэтому hover/active не подавляются
+/// явными `.fill()` / `.stroke()`, как это происходит у `egui::Button`.
+fn styled_button(
+    ui: &mut Ui,
+    label: &str,
+    font: FontId,
+    min_size: Vec2,
+    pad_x: f32,
+    enabled: bool,
+    colors: ButtonColors,
+) -> Response {
+    if !enabled && ui.is_enabled() {
+        // Явно отключённая кнопка: egui сам применит disabled_alpha и вернёт
+        // Response с enabled() == false, сохранив on_disabled_hover_text.
+        return ui
+            .add_enabled_ui(false, |ui| {
+                styled_button_body(ui, label, font, min_size, pad_x, false, colors)
+            })
+            .inner;
+    }
+    styled_button_body(ui, label, font, min_size, pad_x, enabled, colors)
+}
+
+fn styled_button_body(
+    ui: &mut Ui,
+    label: &str,
+    font: FontId,
+    min_size: Vec2,
+    pad_x: f32,
+    enabled: bool,
+    colors: ButtonColors,
+) -> Response {
+    let interactive = enabled && ui.is_enabled();
+    // Отключённая кнопка не должна перехватывать клики и показывать hover.
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    // Цвет текста задаём при отрисовке: PLACEHOLDER в galley заменяется painter.galley.
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let desired = vec2((galley.size().x + pad_x).max(min_size.x), min_size.y);
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    if ui.is_rect_visible(rect) {
+        let state = if !interactive {
+            colors.disabled
+        } else if response.is_pointer_button_down_on() {
+            colors.active
+        } else if response.hovered() {
+            colors.hover
+        } else {
+            colors.idle
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::ZERO,
+            state.fill,
+            Stroke::new(1.0, state.border),
+            StrokeKind::Inside,
+        );
+        let text_pos = pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, state.fg);
+    }
+    let widget_enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, widget_enabled, label)
+    });
+    if interactive {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 /// Основная акцентная кнопка (одна главная точка действия на экране).
 pub fn primary_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> Response {
-    let text = RichText::new(label)
-        .font(font_semibold(12.5))
-        .color(if enabled { p.accent_on } else { p.text_muted });
-    let fill = if enabled { p.accent_fill } else { p.bg_input };
-    let stroke = if enabled {
-        Stroke::new(1.0, p.accent)
-    } else {
-        Stroke::new(1.0, p.border_subtle)
-    };
-    ui.add_enabled(
+    styled_button(
+        ui,
+        label,
+        font_semibold(12.5),
+        vec2(0.0, 28.0),
+        20.0,
         enabled,
-        Button::new(text)
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::ZERO)
-            .min_size(Vec2::new(0.0, 28.0)),
+        ButtonColors::primary(p),
     )
 }
 
 /// Полноширинная главная кнопка запуска (для правого инспектора).
 pub fn primary_button_full(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> Response {
-    let text = RichText::new(label)
-        .font(font_semibold(13.0))
-        .color(if enabled { p.accent_on } else { p.text_muted });
-    let fill = if enabled { p.accent_fill } else { p.bg_input };
-    let stroke = if enabled {
-        Stroke::new(1.0, p.accent)
-    } else {
-        Stroke::new(1.0, p.border_subtle)
-    };
-    ui.add_enabled(
+    let min_width = ui.available_width();
+    styled_button(
+        ui,
+        label,
+        font_semibold(13.0),
+        vec2(min_width, 32.0),
+        20.0,
         enabled,
-        Button::new(text)
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::ZERO)
-            .min_size(Vec2::new(ui.available_width(), 32.0)),
+        ButtonColors::primary(p),
     )
 }
 
 /// Спокойная вторичная кнопка.
 pub fn secondary_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
-    ui.add(
-        Button::new(RichText::new(label).size(12.0).color(p.text_primary))
-            .fill(p.bg_input)
-            .stroke(Stroke::new(1.0, p.border_strong))
-            .corner_radius(CornerRadius::ZERO)
-            .min_size(Vec2::new(0.0, 26.0)),
+    styled_button(
+        ui,
+        label,
+        FontId::proportional(12.0),
+        vec2(0.0, 26.0),
+        18.0,
+        true,
+        ButtonColors::secondary(p),
     )
 }
 
 /// Кнопка опасного / отменяющего действия (отмена, очистка).
 pub fn danger_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
-    ui.add(
-        Button::new(RichText::new(label).font(font_semibold(12.0)).color(p.err))
-            .fill(p.err_soft)
-            .stroke(Stroke::new(1.0, p.err))
-            .corner_radius(CornerRadius::ZERO)
-            .min_size(Vec2::new(0.0, 26.0)),
+    styled_button(
+        ui,
+        label,
+        font_semibold(12.0),
+        vec2(0.0, 26.0),
+        18.0,
+        true,
+        ButtonColors::danger(p),
+    )
+}
+
+/// Компактная кнопка с тем же чётким hover/active откликом, что у вторичных кнопок.
+/// `min_size` задаёт минимальные габариты, `fill_idle` — фон в покое.
+pub fn compact_button(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    font: FontId,
+    min_size: Vec2,
+    fill_idle: Color32,
+) -> Response {
+    styled_button(
+        ui,
+        label,
+        font,
+        min_size,
+        18.0,
+        true,
+        ButtonColors::compact(p, fill_idle),
     )
 }
 
@@ -847,29 +1058,41 @@ pub fn segmented_track<R>(
 
 /// Сегментированная кнопка переключателя внутри `segmented_track`.
 pub fn segment_button(ui: &mut Ui, p: &Palette, selected: bool, label: &str) -> Response {
+    let enabled = ui.is_enabled();
     let font = if selected {
         font_semibold(12.0)
     } else {
         FontId::proportional(12.0)
     };
-    let fg = if selected {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
     // Измеряем ширину по SemiBold, чтобы кнопки не «прыгали» при переключении.
     let measure_w = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font_semibold(12.0), fg)
+        .layout_no_wrap(
+            label.to_owned(),
+            font_semibold(12.0),
+            Color32::PLACEHOLDER,
+        )
         .size()
         .x;
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    // Цвет текста применяем при отрисовке, иначе он запекается в galley.
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
     let desired = vec2(measure_w + 16.0, 22.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
-        let enabled = ui.is_enabled();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let hovered = enabled && response.hovered();
         let painter = ui.painter();
-        if selected {
+        if pressed {
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.bg_active,
+                Stroke::new(1.0, p.accent),
+                StrokeKind::Inside,
+            );
+        } else if selected {
             painter.rect(
                 rect,
                 CornerRadius::ZERO,
@@ -877,12 +1100,18 @@ pub fn segment_button(ui: &mut Ui, p: &Palette, selected: bool, label: &str) -> 
                 Stroke::new(1.0, p.border_strong),
                 StrokeKind::Inside,
             );
-        } else if enabled && response.hovered() {
-            painter.rect_filled(rect, CornerRadius::ZERO, p.bg_hover);
+        } else if hovered {
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.bg_hover,
+                Stroke::new(1.0, p.border_strong),
+                StrokeKind::Inside,
+            );
         }
         let text_color = if !enabled {
             p.text_muted
-        } else if selected || response.hovered() {
+        } else if selected || hovered || pressed {
             p.text_primary
         } else {
             p.text_secondary
@@ -893,29 +1122,36 @@ pub fn segment_button(ui: &mut Ui, p: &Palette, selected: bool, label: &str) -> 
         );
         painter.galley(text_pos, galley, text_color);
     }
-    response
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// Плоский переключатель-чип для слоёв отображения (3D-вьюпорт, ROI, детекция мишени).
 pub fn toggle_chip(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) -> Response {
+    let enabled = ui.is_enabled();
     let selected = *value;
     let font = if selected {
         font_semibold(11.5)
     } else {
         FontId::proportional(11.5)
     };
-    let fg = if selected {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
     // Фиксируем ширину по SemiBold, чтобы тулбар не дёргался при переключении слоёв.
     let measure_w = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font_semibold(11.5), fg)
+        .layout_no_wrap(
+            label.to_owned(),
+            font_semibold(11.5),
+            Color32::PLACEHOLDER,
+        )
         .size()
         .x;
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    // Цвет текста применяем при отрисовке, иначе он запекается в galley.
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
     let desired = vec2(measure_w + 14.0, 22.0);
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
     if response.clicked() {
@@ -924,29 +1160,48 @@ pub fn toggle_chip(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) -> R
     }
     if ui.is_rect_visible(rect) {
         let active = *value;
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let hovered = enabled && response.hovered();
         let painter = ui.painter();
-        let fill = if active {
-            p.accent_soft
-        } else if response.hovered() {
-            p.bg_hover
+        if pressed {
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.bg_active,
+                Stroke::new(1.0, p.accent),
+                StrokeKind::Inside,
+            );
+        } else if active {
+            // На hover активного чипа подкладываем bg_hover под полупрозрачный accent_soft,
+            // чтобы фон стал чуть ярче без введения нового цветового токена.
+            if hovered {
+                painter.rect_filled(rect, CornerRadius::ZERO, p.bg_hover);
+            }
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.accent_soft,
+                Stroke::new(1.0, p.accent),
+                StrokeKind::Inside,
+            );
+        } else if hovered {
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.bg_hover,
+                Stroke::new(1.0, p.accent),
+                StrokeKind::Inside,
+            );
         } else {
-            p.bg_card
-        };
-        let border = if active {
-            p.accent
-        } else if response.hovered() {
-            p.border_strong
-        } else {
-            p.border_subtle
-        };
-        painter.rect(
-            rect,
-            CornerRadius::ZERO,
-            fill,
-            Stroke::new(1.0, border),
-            StrokeKind::Inside,
-        );
-        let text_color = if active || response.hovered() {
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                p.bg_card,
+                Stroke::new(1.0, p.border_subtle),
+                StrokeKind::Inside,
+            );
+        }
+        let text_color = if active || hovered || pressed {
             p.text_primary
         } else {
             p.text_secondary
@@ -957,7 +1212,11 @@ pub fn toggle_chip(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) -> R
         );
         painter.galley(text_pos, galley, text_color);
     }
-    response
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// Прецизионный горизонтальный ползунок (3px дорожка + 4x13px риска-бегунок).
@@ -981,7 +1240,7 @@ pub fn precision_slider_f64(
     let rail_w = rail_right - rail_left;
 
     if enabled
-        && (response.dragged() || response.clicked())
+        && (response.dragged() || response.drag_stopped() || response.clicked())
         && let Some(ptr) = response.interact_pointer_pos()
     {
         let t = ((ptr.x - rail_left) / rail_w).clamp(0.0, 1.0) as f64;
@@ -1459,6 +1718,28 @@ fn _keep_id_import(_: Id) {}
 mod tests {
     use super::*;
 
+    /// Относительная яркость sRGB-канала для расчёта контраста WCAG.
+    fn relative_luminance(color: Color32) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let v = value as f32 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(color.r())
+            + 0.7152 * channel(color.g())
+            + 0.0722 * channel(color.b())
+    }
+
+    /// Контраст двух цветов по формуле WCAG.
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
     #[test]
     fn all_accents_build_distinct_palettes_in_both_modes() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
@@ -1478,5 +1759,107 @@ mod tests {
                 accents.push(p.accent);
             }
         }
+    }
+
+    #[test]
+    fn hover_tokens_and_theme_strokes_differ_from_idle() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for preset in AccentPreset::ALL {
+                let p = mode.palette_with_accent(preset);
+                assert_ne!(
+                    p.accent_hover, p.accent_fill,
+                    "accent_hover совпал с accent_fill ({mode:?}, {preset:?})"
+                );
+                assert_ne!(
+                    p.bg_hover, p.bg_input,
+                    "bg_hover совпал с bg_input ({mode:?}, {preset:?})"
+                );
+                assert_ne!(
+                    p.bg_active, p.bg_hover,
+                    "bg_active совпал с bg_hover ({mode:?}, {preset:?})"
+                );
+
+                let ctx = Context::default();
+                apply_theme(&ctx, mode, preset);
+                let theme = match mode {
+                    ThemeMode::Dark => egui::Theme::Dark,
+                    ThemeMode::Light => egui::Theme::Light,
+                };
+                let style = ctx.style_of(theme);
+                assert_ne!(
+                    style.visuals.widgets.hovered.bg_stroke,
+                    style.visuals.widgets.inactive.bg_stroke,
+                    "рамка hover совпала с рамкой покоя ({mode:?}, {preset:?})"
+                );
+                assert_eq!(
+                    style.visuals.widgets.hovered.bg_stroke.color,
+                    p.accent,
+                    "рамка hover должна использовать акцент ({mode:?}, {preset:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn active_primary_and_danger_states_keep_contrast() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for preset in AccentPreset::ALL {
+                let p = mode.palette_with_accent(preset);
+
+                let primary = ButtonColors::primary(&p);
+                let idle_contrast = contrast_ratio(primary.idle.fg, primary.idle.fill);
+                let active_contrast = contrast_ratio(primary.active.fg, primary.active.fill);
+                assert!(
+                    active_contrast >= 4.5,
+                    "низкий контраст primary active: {active_contrast:.2} ({mode:?}, {preset:?})"
+                );
+                assert!(
+                    active_contrast >= idle_contrast,
+                    "контраст primary active просел относительно покоя: {active_contrast:.2} < {idle_contrast:.2} ({mode:?}, {preset:?})"
+                );
+
+                let danger = ButtonColors::danger(&p);
+                for (state_name, state) in [
+                    ("hover", danger.hover),
+                    ("active", danger.active),
+                ] {
+                    let ratio = contrast_ratio(state.fg, state.fill);
+                    assert!(
+                        ratio >= 5.5,
+                        "низкий контраст danger {state_name}: {ratio:.2} ({mode:?}, {preset:?})"
+                    );
+                }
+                assert_eq!(danger.hover.fg, p.accent_on);
+                assert_eq!(danger.active.fg, p.accent_on);
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_styled_button_returns_disabled_response() {
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(320.0, 160.0),
+            )),
+            ..Default::default()
+        };
+        let mut primary_enabled = None;
+        let mut secondary_enabled = None;
+        let mut danger_enabled = None;
+        let output = ctx.run_ui(input, |ui| {
+            let p = Palette::dark();
+            primary_enabled = Some(primary_button(ui, &p, "Недоступно", false).enabled());
+            ui.add_enabled_ui(false, |ui| {
+                secondary_enabled = Some(secondary_button(ui, &p, "Вторичная").enabled());
+                danger_enabled = Some(danger_button(ui, &p, "Отмена").enabled());
+            });
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(primary_enabled, Some(false));
+        assert_eq!(secondary_enabled, Some(false));
+        assert_eq!(danger_enabled, Some(false));
     }
 }

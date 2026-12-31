@@ -288,6 +288,9 @@ impl VideoPlayer {
         }
     }
 
+    /// Перемотать плеер к кадру, ближайшему к `seconds` в полуинтервале `[0, duration)`.
+    /// Если декодер уже стоит на последнем кадре потока и запрошенное время лежит
+    /// правее него в `[0, duration)`, возвращает `Ok(())`, оставаясь на последнем кадре.
     pub fn seek_to_time(&mut self, seconds: f64) -> Result<(), VideoError> {
         // Без известной длительности допустима только позиция 0: плеер уже на кадре 0.
         if self.duration_seconds <= 0.0 {
@@ -303,6 +306,9 @@ impl VideoPlayer {
         let tolerance = self.frame_interval_micros();
         match self.frame_nearest(target, tolerance)? {
             Advance::Frame { .. } | Advance::Gap { .. } => Ok(()),
+            // Если декодер уже стоит на последнем кадре потока, а цель лежит в [0, duration),
+            // это ближайший доступный кадр — повторный seek у края не должен давать ошибку.
+            Advance::EndOfStream if self.current_pts_micros.is_some() => Ok(()),
             Advance::EndOfStream => Err(format!("В момент {seconds} с кадров нет").into()),
         }
     }
@@ -329,6 +335,7 @@ impl VideoPlayer {
         let tolerance = self.frame_interval_micros();
         match self.frame_nearest(target, tolerance)? {
             Advance::Frame { .. } | Advance::Gap { .. } => Ok(()),
+            Advance::EndOfStream if self.current_pts_micros.is_some() => Ok(()),
             Advance::EndOfStream => Err(VideoError::EndOfStream),
         }
     }
